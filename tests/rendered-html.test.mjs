@@ -70,7 +70,7 @@ test("server-renders the FDE assistant workbench", async () => {
 });
 
 test("keeps AI access server-side and documents local configuration", async () => {
-  const [route, generateRoute, llm, component, markdown, readiness, config, packageJson] = await Promise.all([
+  const [route, generateRoute, llm, component, markdown, readiness, config, packageJson, generationStore] = await Promise.all([
     readFile(new URL("../app/api/ask/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/api/generate/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/lib/llm.ts", import.meta.url), "utf8"),
@@ -79,6 +79,7 @@ test("keeps AI access server-side and documents local configuration", async () =
     readFile(new URL("../app/lib/readiness.ts", import.meta.url), "utf8"),
     readFile(new URL("../.env.example", import.meta.url), "utf8"),
     readFile(new URL("../package.json", import.meta.url), "utf8"),
+    readFile(new URL("../app/lib/generation-store.ts", import.meta.url), "utf8"),
   ]);
 
   assert.match(route, /testOnly/);
@@ -109,6 +110,9 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(generateRoute, /export async function GET/);
   assert.match(generateRoute, /claimGenerationBatch/);
   assert.match(generateRoute, /checkpointPromptContext/);
+  assert.match(generateRoute, /checkpointPersisted/);
+  assert.match(generateRoute, /生产环境必须使用可恢复的分批生成入口/);
+  assert.match(generateRoute, /readGenerationJob/);
   assert.match(generateRoute, /nextBatch/);
   assert.match(generateRoute, /userStory/);
   assert.match(generateRoute, /systemActions/);
@@ -139,6 +143,11 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /重新输入重新生成/);
   assert.match(component, /清除上一次生成结果和检查点/);
   assert.match(component, /error-stage-actions/);
+  assert.match(component, /savedDraftStorageKey/);
+  assert.match(component, /generationIdRef/);
+  assert.match(component, /firstUnconfirmedStageIndex/);
+  assert.match(component, /重新审计修改/);
+  assert.match(component, /server-recovery-card/);
   assert.match(component, /<ErrorStage /);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
   assert.ok(generateProjectSource.indexOf("generationCheckpointStorageKey") < generateProjectSource.indexOf("if (!modelConfig.configured)"), "生成前必须先恢复检查点，再检查模型配置");
@@ -178,6 +187,8 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(readiness, /hasTaskCycle/);
   assert.match(readiness, /DOCS-IMPLEMENTATION-DETAIL/);
   assert.match(readiness, /DOCS-UNIQUE-CONTENT/);
+  assert.match(generationStore, /active_started_at < datetime\('now', '-5 minutes'\)/);
+  assert.doesNotMatch(generationStore, /staleBefore/);
   assert.match(route, /isJsonObject/);
   assert.match(generateRoute, /请求体必须是 JSON 对象/);
 });

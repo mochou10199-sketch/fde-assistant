@@ -55,6 +55,7 @@ const pipelineBatches = [
 const generationCheckpointStorageKey = "fde-assistant-generation-checkpoint-v4";
 const legacyGenerationCheckpointStorageKey = "fde-assistant-generation-checkpoint-v3";
 const savedProjectStorageKey = "fde-assistant-project-v1";
+const savedDraftStorageKey = "fde-assistant-project-draft-v1";
 const savedProjectMaxAgeMs = 30 * 24 * 60 * 60 * 1000;
 const savedProjectMaxBytes = 4 * 1024 * 1024;
 
@@ -62,8 +63,9 @@ type ValidationIssue = { path: string; code: string; message: string };
 type ReadinessIssue = { id: string; label: string; detail: string; evidence: string; remediation: string };
 type GenerationIssue = ValidationIssue | ReadinessIssue;
 type SavedGeneration = { idea: string; model: string; nextBatch: number; checkpoint: Record<string, unknown>; generationId?: string };
-type SavedProject = { version: 1; idea: string; project: Project; confirmedStages: StageId[]; savedAt: string };
-type ServerGenerationSummary = { generationId: string; idea: string; model: string; nextBatch: number; status: "running" | "failed" | "succeeded" };
+type SavedProject = { version: 1; idea: string; project: Project; confirmedStages: StageId[]; savedAt: string; generationId?: string; draft?: boolean };
+type SavedDraft = { version: 1; idea: string; project: Project; confirmedStages: StageId[]; savedAt: string; generationId?: string };
+type ServerGenerationSummary = { generationId: string; idea: string; model: string; nextBatch: number; status: "running" | "failed" | "succeeded"; error?: string; updatedAt?: string };
 
 function readStorageValue(storage: Storage, key: string) {
   try {
@@ -134,14 +136,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function isRestorableProject(value: unknown): value is Project {
+function isRestorableProject(value: unknown, requireReadiness = true): value is Project {
   if (!isRecord(value) || typeof value.title !== "string" || typeof value.idea !== "string" || typeof value.oneLiner !== "string") return false;
   const decomposition = value.decomposition;
   const brief = value.brief;
   const tech = value.tech;
   const engineering = value.engineering;
   const readiness = value.readiness;
-  if (!isRecord(decomposition) || !isRecord(brief) || !isRecord(tech) || !isRecord(engineering) || !isRecord(readiness)) return false;
+  if (!isRecord(decomposition) || !isRecord(brief) || !isRecord(tech) || !isRecord(engineering)) return false;
+  if (readiness !== undefined && !isRecord(readiness)) return false;
+  if (requireReadiness && !isRecord(readiness)) return false;
   if (!["users", "flow", "features", "prototype", "docs"].every((field) => Array.isArray(value[field]))) return false;
   if (!["facts", "actors", "scenarios", "inputs", "outputs", "assumptions", "constraints", "openQuestions", "acceptanceCriteria", "outOfScope"].every((field) => Array.isArray(decomposition[field]))) return false;
   if (!["stack", "architecture", "risks", "assumptions", "verificationPlan", "operationalNotes"].every((field) => Array.isArray(tech[field]))) return false;
@@ -150,6 +154,7 @@ function isRestorableProject(value: unknown): value is Project {
   const deployment = engineering.deployment;
   if (!isRecord(testing) || !["levels", "entryCriteria", "exitCriteria", "cases", "evaluation"].every((field) => Array.isArray(testing[field]))) return false;
   if (!isRecord(deployment) || !["environments", "configuration", "pipeline", "observability", "rollback", "backupAndRecovery", "incidentResponse"].every((field) => Array.isArray(deployment[field]))) return false;
+  if (readiness === undefined) return true;
   if (typeof readiness.score !== "number" || readiness.score < 0 || readiness.score > 100 || typeof readiness.status !== "string" || !["ready", "needs_revision", "blocked"].includes(readiness.status) || !Array.isArray(readiness.stages) || !Array.isArray(readiness.issues)) return false;
   try {
     const audited = auditProject(value as Project);
@@ -172,7 +177,7 @@ function readSavedProject() {
         continue;
       }
       const confirmedStages = Array.isArray(saved.confirmedStages) ? saved.confirmedStages.filter((stage): stage is StageId => stages.some((item) => item.id === stage)) : [];
-      return { version: 1 as const, idea: saved.idea, project: saved.project, confirmedStages, savedAt: new Date(savedAt).toISOString() };
+      return { version: 1 as const, idea: saved.idea, project: saved.project, confirmedStages, savedAt: new Date(savedAt).toISOString(), generationId: typeof saved.generationId === "string" ? saved.generationId : undefined, draft: saved.draft === true };
     } catch {
       // Try the session fallback before deciding that no project can be restored.
     }
@@ -180,8 +185,8 @@ function readSavedProject() {
   return null;
 }
 
-function saveProjectSnapshot(idea: string, project: Project, confirmedStages: readonly StageId[]) {
-  const saved: SavedProject = { version: 1, idea, project, confirmedStages: [...confirmedStages], savedAt: new Date().toISOString() };
+function saveProjectSnapshot(idea: string, project: Project, confirmedStages: readonly StageId[], generationId?: string, draft = false) {
+  const saved: SavedProject = { version: 1, idea, project, confirmedStages: [...confirmedStages], savedAt: new Date().toISOString(), generationId, draft };
   const serialized = JSON.stringify(saved);
   if (new TextEncoder().encode(serialized).byteLength > savedProjectMaxBytes) return false;
   let savedSuccessfully = false;
@@ -201,6 +206,51 @@ function saveProjectSnapshot(idea: string, project: Project, confirmedStages: re
 function clearSavedProject() {
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
     if (storage) removeStorageValue(storage, savedProjectStorageKey);
+  }
+}
+
+function readSavedDraft() {
+  for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
+    const raw = storage ? readStorageValue(storage, savedDraftStorageKey) : null;
+    if (!raw) continue;
+    try {
+      const saved = JSON.parse(raw) as Partial<SavedDraft>;
+      const savedAt = typeof saved.savedAt === "string" ? Date.parse(saved.savedAt) : Number.NaN;
+      if (saved.version !== 1 || !saved.idea || !isRestorableProject(saved.project, false) || !Number.isFinite(savedAt)) continue;
+      if (Date.now() - savedAt > savedProjectMaxAgeMs) {
+        if (storage) removeStorageValue(storage, savedDraftStorageKey);
+        continue;
+      }
+      const confirmedStages = Array.isArray(saved.confirmedStages) ? saved.confirmedStages.filter((stage): stage is StageId => stages.some((item) => item.id === stage)) : [];
+      return { version: 1 as const, idea: saved.idea, project: saved.project, confirmedStages, savedAt: new Date(savedAt).toISOString(), generationId: typeof saved.generationId === "string" ? saved.generationId : undefined };
+    } catch {
+      // Try the session fallback before deciding that no draft can be restored.
+    }
+  }
+  return null;
+}
+
+function saveDraftSnapshot(idea: string, project: Project, confirmedStages: readonly StageId[], generationId?: string) {
+  const saved: SavedDraft = { version: 1, idea, project, confirmedStages: [...confirmedStages], savedAt: new Date().toISOString(), generationId };
+  const serialized = JSON.stringify(saved);
+  if (new TextEncoder().encode(serialized).byteLength > savedProjectMaxBytes) return false;
+  let savedSuccessfully = false;
+  for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
+    if (!storage) continue;
+    try {
+      storage.setItem(savedDraftStorageKey, serialized);
+      savedSuccessfully = true;
+      break;
+    } catch {
+      // Fall back to session storage when the persistent browser quota is full.
+    }
+  }
+  return savedSuccessfully;
+}
+
+function clearSavedDraft() {
+  for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
+    if (storage) removeStorageValue(storage, savedDraftStorageKey);
   }
 }
 
@@ -325,12 +375,18 @@ export function FDEWorkbench() {
   const [generationMode, setGenerationMode] = useState<GenerationMode>("blocked");
   const [canResumeGeneration, setCanResumeGeneration] = useState(false);
   const [generationIssues, setGenerationIssues] = useState<GenerationIssue[]>([]);
+  const [serverRecoveryJobs, setServerRecoveryJobs] = useState<ServerGenerationSummary[]>([]);
+  const [serverRecoveryLoading, setServerRecoveryLoading] = useState(false);
   const generationTimers = useRef<number[]>([]);
   const generationRequest = useRef<AbortController | null>(null);
+  const generationIdRef = useRef<string | null>(null);
 
   const activeStageIndex = stages.findIndex((stage) => stage.id === activeStage);
   const isProjectReady = projectStatus === "ready" || projectStatus === "draft";
-  const canExport = isProjectReady && project.readiness?.status === "ready";
+  const nextUnconfirmedStageIndex = stages.findIndex((stage) => !confirmedStages.includes(stage.id));
+  const firstUnconfirmedStageIndex = nextUnconfirmedStageIndex === -1 ? stages.length : nextUnconfirmedStageIndex;
+  const canConfirmActiveStage = isProjectReady && project.readiness?.status === "ready" && activeStageIndex === firstUnconfirmedStageIndex;
+  const canExport = isProjectReady && project.readiness?.status === "ready" && confirmedStages.length === stages.length;
   const selectedPrototype = useMemo(() => project.prototype.find((screen) => screen.id === activePrototype) ?? project.prototype[0] ?? { id: "", label: "", title: "", description: "", cta: "", route: "", layout: [], components: [], states: [], interactions: [], dataBindings: [], accessibility: [] }, [activePrototype, project.prototype]);
   const statusText = projectStatus === "idle" ? "未生成" : projectStatus === "generating" ? "生成中" : projectStatus === "draft" ? "有未确认修改" : projectStatus === "error" ? "生成失败" : "待你确认";
   const healthScore = project.readiness?.score ?? null;
@@ -376,35 +432,20 @@ export function FDEWorkbench() {
   useEffect(() => {
     let cancelled = false;
     const restoreFromServer = async () => {
-      if (readSavedProject() || readSavedGeneration()) return;
+      if (readSavedProject() || readSavedDraft() || readSavedGeneration()) return;
+      setServerRecoveryLoading(true);
       try {
         const listResponse = await fetch("/api/generate", { headers: { Accept: "application/json" } });
         if (!listResponse.ok) return;
         const listPayload = await listResponse.json() as { jobs?: ServerGenerationSummary[] };
-        const candidate = Array.isArray(listPayload.jobs)
-          ? listPayload.jobs.find((job) => job && (job.status === "failed" || job.status === "running") && Number.isInteger(job.nextBatch) && job.nextBatch > 0 && job.nextBatch <= pipelineBatches.length && /^[A-Za-z0-9_-]{8,128}$/.test(job.generationId))
-          : undefined;
-        if (!candidate) return;
-
-        const detailResponse = await fetch(`/api/generate?generationId=${encodeURIComponent(candidate.generationId)}`, { headers: { Accept: "application/json" } });
-        if (!detailResponse.ok) return;
-        const detail = await detailResponse.json() as { idea?: unknown; model?: unknown; nextBatch?: unknown; checkpoint?: unknown; generationId?: unknown; status?: unknown };
-        const nextBatch = typeof detail.nextBatch === "number" ? detail.nextBatch : -1;
-        if (cancelled || readSavedProject() || typeof detail.idea !== "string" || typeof detail.model !== "string" || !isRecord(detail.checkpoint) || typeof detail.generationId !== "string" || !Number.isInteger(nextBatch)) return;
-        const saved: SavedGeneration = { idea: detail.idea, model: detail.model, nextBatch, checkpoint: detail.checkpoint, generationId: detail.generationId };
-        const batchIndex = resumeBatchIndex(saved);
-        if (batchIndex <= 0 || batchIndex >= pipelineBatches.length) return;
-        saveGenerationCheckpoint(saved);
-        setIdea(saved.idea);
-        setProject(emptyProject(saved.idea));
-        setGenerationStep(pipelineBatches[batchIndex]?.phaseIndex ?? 0);
-        setCompletedStageCount(pipelineBatches[batchIndex - 1]?.completedStageCount ?? 0);
-        setProjectStatus("error");
-        setGenerationMode("blocked");
-        setGenerationMessage(`已从服务端恢复 ${saved.model} 的生成检查点，已完成前 ${batchIndex} 个批次；点击继续后会从失败位置恢复。`);
-        setCanResumeGeneration(true);
+        const jobs = Array.isArray(listPayload.jobs)
+          ? listPayload.jobs.filter((job): job is ServerGenerationSummary => Boolean(job) && (job.status === "failed" || job.status === "running" || job.status === "succeeded") && Number.isInteger(job.nextBatch) && job.nextBatch > 0 && job.nextBatch <= pipelineBatches.length && /^[A-Za-z0-9_-]{8,128}$/.test(job.generationId)).slice(0, 5)
+          : [];
+        if (!cancelled) setServerRecoveryJobs(jobs);
       } catch {
         // Server-side recovery is best effort; keep the empty state if storage is unavailable.
+      } finally {
+        if (!cancelled) setServerRecoveryLoading(false);
       }
     };
     void restoreFromServer();
@@ -415,18 +456,22 @@ export function FDEWorkbench() {
     const timer = window.setTimeout(() => {
       try {
         const saved = readSavedProject();
-        if (!saved) return;
-        setIdea(saved.idea);
-        setProject(saved.project);
-        setProjectStatus(saved.project.readiness?.status === "ready" ? "ready" : "draft");
-        setActiveStage(saved.confirmedStages.at(-1) ? stages[Math.min(stages.findIndex((stage) => stage.id === saved.confirmedStages.at(-1)) + 1, stages.length - 1)].id : "decompose");
-        setConfirmedStages(saved.confirmedStages);
+        const draft = saved ? null : readSavedDraft();
+        const restored = saved ?? draft;
+        if (!restored) return;
+        generationIdRef.current = restored.generationId ?? null;
+        setIdea(restored.idea);
+        setProject(restored.project);
+        setProjectStatus(saved && !saved.draft && saved.project.readiness?.status === "ready" ? "ready" : "draft");
+        setActiveStage(restored.confirmedStages.at(-1) ? stages[Math.min(stages.findIndex((stage) => stage.id === restored.confirmedStages.at(-1)) + 1, stages.length - 1)].id : "decompose");
+        setConfirmedStages(restored.confirmedStages);
         setGenerationStep(generationPhases.length);
         setCompletedStageCount(generationPhases.length);
         setGenerationMode("model");
-        setGenerationMessage(`已恢复本机保存的项目“${saved.project.title}”，最近保存于 ${new Date(saved.savedAt).toLocaleString("zh-CN")}。`);
+        setGenerationMessage(`${saved && !saved.draft ? "已恢复本机保存的项目" : "已恢复本机草稿"}“${restored.project.title || "未命名项目"}”，最近保存于 ${new Date(restored.savedAt).toLocaleString("zh-CN")}。请重新审计草稿后再确认阶段。`);
       } catch {
         clearSavedProject();
+        clearSavedDraft();
       }
     }, 0);
     return () => window.clearTimeout(timer);
@@ -435,7 +480,7 @@ export function FDEWorkbench() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
-        if (readSavedProject()) return;
+        if (readSavedProject() || readSavedDraft()) return;
         const saved = readSavedGeneration();
         if (!saved || !saved.idea || !saved.model || !Number.isInteger(saved.nextBatch) || saved.nextBatch <= 0 || saved.nextBatch > pipelineBatches.length || !saved.checkpoint || typeof saved.checkpoint !== "object") return;
         const batchIndex = resumeBatchIndex(saved);
@@ -458,8 +503,13 @@ export function FDEWorkbench() {
 
   useEffect(() => {
     if (!isProjectReady || !project.provenance || !project.readiness) return;
-    saveProjectSnapshot(idea, project, confirmedStages);
-  }, [confirmedStages, idea, isProjectReady, project]);
+    saveProjectSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined, projectStatus === "draft");
+  }, [confirmedStages, idea, isProjectReady, project, projectStatus]);
+
+  useEffect(() => {
+    if (projectStatus !== "draft" || !project.provenance || project.readiness) return;
+    saveDraftSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined);
+  }, [confirmedStages, idea, project, projectStatus]);
 
   function clearGenerationTimers() {
     generationTimers.current.forEach((timer) => window.clearTimeout(timer));
@@ -469,6 +519,65 @@ export function FDEWorkbench() {
   function notify(message: string) {
     setToast(message);
     window.setTimeout(() => setToast(""), 2600);
+  }
+
+  async function restoreServerGeneration(generationId: string) {
+    setServerRecoveryLoading(true);
+    try {
+      const response = await fetch(`/api/generate?generationId=${encodeURIComponent(generationId)}`, { headers: { Accept: "application/json" } });
+      if (!response.ok) {
+        notify("服务端任务暂时无法读取，请稍后重试。");
+        return;
+      }
+      const detail = await response.json() as { idea?: unknown; model?: unknown; nextBatch?: unknown; checkpoint?: unknown; project?: unknown; generationId?: unknown; status?: unknown };
+      const nextBatch = typeof detail.nextBatch === "number" ? detail.nextBatch : -1;
+      if (typeof detail.idea !== "string" || typeof detail.model !== "string" || typeof detail.generationId !== "string" || !Number.isInteger(nextBatch)) {
+        notify("服务端任务数据不完整，无法安全恢复。");
+        return;
+      }
+      generationIdRef.current = detail.generationId;
+      if (detail.status === "succeeded" && isRestorableProject(detail.project)) {
+        clearSavedDraft();
+        saveProjectSnapshot(detail.idea, detail.project, [], detail.generationId, false);
+        setIdea(detail.idea);
+        setProject(detail.project);
+        setProjectStatus("ready");
+        setConfirmedStages([]);
+        setGenerationStep(generationPhases.length);
+        setCompletedStageCount(generationPhases.length);
+        setGenerationMode("model");
+        setCanResumeGeneration(false);
+        setGenerationMessage(`已恢复服务端项目“${detail.project.title}”，请从需求拆解开始按顺序确认。`);
+        setServerRecoveryJobs([]);
+        notify("已恢复服务端项目。");
+        return;
+      }
+      if (!isRecord(detail.checkpoint)) {
+        notify("服务端任务没有可恢复的检查点。");
+        return;
+      }
+      const saved: SavedGeneration = { idea: detail.idea, model: detail.model, nextBatch, checkpoint: detail.checkpoint, generationId: detail.generationId };
+      const batchIndex = resumeBatchIndex(saved);
+      if (batchIndex <= 0 || batchIndex >= pipelineBatches.length) {
+        notify("服务端检查点已完成或位置无效，请选择已完成项目恢复。");
+        return;
+      }
+      saveGenerationCheckpoint(saved);
+      setIdea(saved.idea);
+      setProject(emptyProject(saved.idea));
+      setGenerationStep(pipelineBatches[batchIndex]?.phaseIndex ?? 0);
+      setCompletedStageCount(pipelineBatches[batchIndex - 1]?.completedStageCount ?? 0);
+      setProjectStatus("error");
+      setGenerationMode("blocked");
+      setGenerationMessage(`已恢复 ${saved.model} 的服务端检查点，前 ${batchIndex} 个批次已保存；点击生成后从失败位置继续。`);
+      setCanResumeGeneration(true);
+      setServerRecoveryJobs([]);
+      notify("已恢复服务端检查点。");
+    } catch {
+      notify("服务端任务恢复失败，请检查网络后重试。");
+    } finally {
+      setServerRecoveryLoading(false);
+    }
   }
 
   function getEffectiveModelConfig() {
@@ -591,6 +700,7 @@ export function FDEWorkbench() {
     let checkpoint: Record<string, unknown> = {};
     let startBatch = 0;
     let generationId = createGenerationId();
+    let serverCheckpointPersisted = false;
     try {
       const saved = readSavedGeneration();
       if (saved && saved.idea === rawIdea && saved.model === modelConfig.model && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") {
@@ -675,9 +785,11 @@ export function FDEWorkbench() {
 
     const requestController = new AbortController();
     generationRequest.current = requestController;
+    generationIdRef.current = generationId;
 
     setProjectStatus("generating");
     clearSavedProject();
+    clearSavedDraft();
     setProject(emptyProject(rawIdea));
     setGenerationStep(pipelineBatches[startBatch]?.phaseIndex ?? 0);
     setCompletedStageCount(startBatch > 0 ? pipelineBatches[startBatch - 1].completedStageCount : 0);
@@ -708,7 +820,7 @@ export function FDEWorkbench() {
             generationId,
             nextBatch: batchIndex + 1,
             ...(batch.stage === "engineering-document" ? { documentIndex: batch.documentIndex } : {}),
-            checkpoint,
+            ...(!serverCheckpointPersisted ? { checkpoint } : {}),
           }),
           signal: requestController.signal,
         });
@@ -722,18 +834,22 @@ export function FDEWorkbench() {
           stageLabel?: string;
           completedStageCount?: number;
           generationId?: string;
+          checkpointPersisted?: boolean;
           issues?: GenerationIssue[];
           failureKind?: GenerationFailureKind;
         };
 
         if ((data.mode === "partial" || data.mode === "model") && data.checkpoint) {
           generationId = typeof data.generationId === "string" ? data.generationId : generationId;
+          generationIdRef.current = generationId;
+          serverCheckpointPersisted = data.checkpointPersisted === true;
           checkpoint = data.checkpoint;
           const completed = typeof data.completedStageCount === "number" ? data.completedStageCount : batch.phaseIndex + 1;
           setCompletedStageCount(completed);
           saveGenerationCheckpoint({ idea: rawIdea, model: modelConfig.model, generationId, nextBatch: batchIndex + 1, checkpoint } satisfies SavedGeneration);
           if (data.mode === "model" && data.project) {
-            saveProjectSnapshot(rawIdea, data.project, []);
+            saveProjectSnapshot(rawIdea, data.project, [], generationId, false);
+            clearSavedDraft();
             clearGenerationCheckpoint();
             setGenerationIssues([]);
             setProject(data.project);
@@ -792,6 +908,8 @@ export function FDEWorkbench() {
     generationRequest.current = null;
     clearGenerationCheckpoint();
     clearSavedProject();
+    clearSavedDraft();
+    generationIdRef.current = null;
     setProject(emptyProject(idea));
     setProjectStatus("idle");
     setGenerationStep(0);
@@ -818,6 +936,8 @@ export function FDEWorkbench() {
     generationRequest.current = null;
     clearGenerationCheckpoint();
     clearSavedProject();
+    clearSavedDraft();
+    generationIdRef.current = null;
     setIdea("");
     setProject(emptyProject());
     setProjectStatus("idle");
@@ -836,6 +956,14 @@ export function FDEWorkbench() {
 
   function confirmStage() {
     if (!isProjectReady) return;
+    if (!project.readiness || project.readiness.status !== "ready") {
+      notify("当前内容尚未通过开发准入审计，请先重新审计修改。");
+      return;
+    }
+    if (activeStageIndex !== firstUnconfirmedStageIndex) {
+      notify(`请先按顺序确认${stages[firstUnconfirmedStageIndex]?.label ?? "前置阶段"}。`);
+      return;
+    }
     const currentStage = activeStage;
     setConfirmedStages((current) => current.includes(currentStage) ? current : [...current, currentStage]);
     setEditingBrief(false);
@@ -852,7 +980,27 @@ export function FDEWorkbench() {
   function updateBrief(field: keyof Project["brief"], value: string) {
     setProject((current) => { const next = { ...current, brief: { ...current.brief, [field]: value } }; delete next.readiness; return next; });
     setProjectStatus("draft");
-    setConfirmedStages((current) => current.filter((stage) => stage !== "brief"));
+    setConfirmedStages([]);
+    clearSavedProject();
+    clearSavedDraft();
+  }
+
+  function reAuditDraft() {
+    try {
+      const readiness = auditProject(project);
+      setProject((current) => ({ ...current, readiness }));
+      setProjectStatus(readiness.status === "ready" ? "ready" : "draft");
+      setConfirmedStages([]);
+      setActiveStage("decompose");
+      if (readiness.status === "ready") {
+        clearSavedDraft();
+        notify("修改已通过自动审计，请从需求拆解开始按顺序确认。");
+      } else {
+        notify("修改仍包含审计问题，请根据开发准入审查结果继续修订。");
+      }
+    } catch {
+      notify("重新审计失败，请检查项目说明内容后重试。");
+    }
   }
 
   async function exportMarkdownPackage() {
@@ -905,7 +1053,7 @@ export function FDEWorkbench() {
         <p className="rail-label">项目工作流</p>
         <nav className="stage-nav" aria-label="项目工作流阶段">
           {stages.map((stage, index) => (
-            <button className={`stage-button ${activeStage === stage.id ? "is-active" : ""}`} key={stage.id} type="button" onClick={() => setActiveStage(stage.id)} disabled={!isProjectReady}>
+            <button className={`stage-button ${activeStage === stage.id ? "is-active" : ""}`} key={stage.id} type="button" onClick={() => setActiveStage(stage.id)} disabled={!isProjectReady || index > firstUnconfirmedStageIndex}>
               <span className="stage-index">{String(index + 1).padStart(2, "0")}</span>
               <span className="stage-name">{stage.label}</span>
               <span className="stage-hint">{stage.hint}</span>
@@ -965,14 +1113,16 @@ export function FDEWorkbench() {
             <div className="generation-phases">{generationPhases.map((phase, index) => { const phaseState = projectStatus === "generating" ? index < generationStep ? "is-done" : index === generationStep ? "is-current" : "" : isProjectReady ? "is-done" : ""; return <div className={`generation-phase ${phaseState}`} key={phase.label}><span>{phaseState === "is-done" ? "✓" : String(index + 1).padStart(2, "0")}</span>{phase.label}</div>; })}</div>
           </section>
 
+          {serverRecoveryJobs.length > 0 ? <section className="server-recovery-card" aria-label="服务端可恢复任务"><div><span className="eyebrow">SERVER RECOVERY</span><h3>发现可恢复的历史任务</h3><p>请选择要恢复的任务；系统不会自动覆盖当前输入或项目。</p></div><div className="server-recovery-list">{serverRecoveryJobs.map((job) => <div className="server-recovery-item" key={job.generationId}><div><strong>{job.idea}</strong><span>{job.status === "succeeded" ? "已完成项目" : job.status === "running" ? "处理中" : "失败检查点"} · {job.model}</span>{job.error ? <small>{job.error}</small> : null}</div><button className="ghost-button" type="button" onClick={() => void restoreServerGeneration(job.generationId)} disabled={serverRecoveryLoading}>{serverRecoveryLoading ? "读取中…" : job.status === "succeeded" ? "恢复项目" : "恢复检查点"}</button></div>)}</div><button className="text-button" type="button" onClick={() => setServerRecoveryJobs([])} disabled={serverRecoveryLoading}>忽略这些任务</button></section> : null}
+
           <div className="progress-strip" aria-label="项目生成进度">
-            {stages.map((stage, index) => <button className={`progress-item ${index < completedStageCount ? "is-done" : ""} ${activeStage === stage.id ? "is-active" : ""}`} key={stage.id} type="button" onClick={() => setActiveStage(stage.id)} disabled={!isProjectReady}><span className="progress-number">{index < completedStageCount ? "✓" : index + 1}</span><span>{stage.label}</span></button>)}
+            {stages.map((stage, index) => <button className={`progress-item ${index < completedStageCount ? "is-done" : ""} ${activeStage === stage.id ? "is-active" : ""}`} key={stage.id} type="button" onClick={() => setActiveStage(stage.id)} disabled={!isProjectReady || index > firstUnconfirmedStageIndex}><span className="progress-number">{index < completedStageCount ? "✓" : index + 1}</span><span>{stage.label}</span></button>)}
           </div>
 
           <div className="report-grid">
             <section className="report-card">{projectStatus === "idle" ? renderEmptyStage() : projectStatus === "generating" ? renderGeneratingStage(generationStep) : projectStatus === "error" ? <ErrorStage message={generationMessage} issues={generationIssues} hasCheckpoint={completedStageCount > 0} onReset={resetForNewGeneration} /> : <><div className="data-boundary-note report-source-note">来源：客户本次输入 + {project.provenance?.label ?? "模型响应"}；未连接外部业务数据，所有结论都需客户确认。</div>{renderStage(activeStage, project, selectedPrototype, activePrototype, setActivePrototype, confirmedStages)}</>}
-              {editingBrief && isProjectReady && activeStage === "brief" ? <section className="editor-card" aria-label="编辑项目说明"><div className="section-title"><h4>编辑项目说明</h4><span>LOCAL DRAFT</span></div><div className="editor-grid">{(["problem", "solution", "goal", "constraints"] as const).map((field) => <label key={field}><span>{field === "problem" ? "要解决的问题" : field === "solution" ? "解决方案假设" : field === "goal" ? "第一阶段目标" : "边界与原则"}</span><textarea value={project.brief[field]} onChange={(event) => updateBrief(field, event.target.value)} /></label>)}</div><button className="ghost-button" type="button" onClick={() => { setEditingBrief(false); notify("项目说明修改已保存为本地草稿。"); }}>完成编辑</button></section> : null}
-              {isProjectReady ? <div className="stage-actions"><div><span>当前阶段 {activeStageIndex + 1} / {stages.length}</span><strong>{confirmedStages.includes(activeStage) ? "本阶段已确认" : "等待你的确认"}</strong></div><div className="stage-action-buttons">{activeStage === "brief" ? <button className="ghost-button" type="button" onClick={() => setEditingBrief((current) => !current)}>{editingBrief ? "收起编辑" : "编辑项目说明"}</button> : null}<button className="confirm-button" type="button" onClick={confirmStage}>{activeStageIndex === stages.length - 1 ? "确认交付包" : "确认本阶段并继续 →"}</button></div></div> : null}
+              {editingBrief && isProjectReady && activeStage === "brief" ? <section className="editor-card" aria-label="编辑项目说明"><div className="section-title"><h4>编辑项目说明</h4><span>LOCAL DRAFT</span></div><div className="editor-grid">{(["problem", "solution", "goal", "constraints"] as const).map((field) => <label key={field}><span>{field === "problem" ? "要解决的问题" : field === "solution" ? "解决方案假设" : field === "goal" ? "第一阶段目标" : "边界与原则"}</span><textarea value={project.brief[field]} onChange={(event) => updateBrief(field, event.target.value)} /></label>)}</div><div className="stage-action-buttons"><button className="ghost-button" type="button" onClick={() => { setEditingBrief(false); notify("项目说明修改已保存为本地草稿，请重新审计后继续。"); }}>完成编辑</button><button className="confirm-button" type="button" onClick={reAuditDraft}>重新审计修改</button></div></section> : null}
+              {isProjectReady ? <div className="stage-actions"><div><span>当前阶段 {activeStageIndex + 1} / {stages.length}</span><strong>{confirmedStages.includes(activeStage) ? "本阶段已确认" : project.readiness?.status !== "ready" ? "请先重新审计" : "等待你的确认"}</strong></div><div className="stage-action-buttons">{activeStage === "brief" ? <button className="ghost-button" type="button" onClick={() => setEditingBrief((current) => !current)}>{editingBrief ? "收起编辑" : "编辑项目说明"}</button> : null}<button className="confirm-button" type="button" onClick={confirmStage} disabled={!canConfirmActiveStage} title={project.readiness?.status !== "ready" ? "请先重新审计当前修改" : activeStageIndex !== firstUnconfirmedStageIndex ? "请按顺序确认阶段" : undefined}>{activeStageIndex === stages.length - 1 ? "确认交付包" : "确认本阶段并继续 →"}</button></div></div> : null}
             </section>
             <aside className="side-stack">
               <div className="side-card"><h4>项目健康度</h4><div className={`score-ring ${healthScore === null ? "is-empty" : ""}`}><strong>{healthScore ?? "—"}</strong><span>{healthScore === null ? "待审计" : "/100"}</span></div><p className="score-copy">{projectStatus === "idle" ? "生成真实项目包并完成审计后显示准入分数。" : projectStatus === "generating" ? `已完成 ${completedStageCount} / ${stages.length} 个生成阶段，当前批次仍在处理。` : projectStatus === "error" ? `已保留 ${completedStageCount} / ${stages.length} 个通过校验的生成阶段；当前没有可冒充健康度的准入分数。` : "根据开发准入审计结果计算，不等同于流程完成度。"}</p></div>

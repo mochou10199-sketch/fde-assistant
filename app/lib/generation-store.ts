@@ -24,6 +24,10 @@ export type GenerationBatchClaim =
   | { status: "conflict"; job: GenerationJob | null }
   | { status: "unavailable" };
 
+export type GenerationJobRead =
+  | { status: "available"; job: GenerationJob | null }
+  | { status: "unavailable" };
+
 type GenerationJobRow = {
   generation_id: string;
   owner_id: string;
@@ -42,7 +46,6 @@ type GenerationJobRow = {
 };
 
 let schemaReady: Promise<boolean> | null = null;
-const generationLeaseMs = 5 * 60 * 1_000;
 const maxPersistedJsonBytes = 8 * 1024 * 1024;
 const maxGenerationErrorLength = 2_000;
 
@@ -130,17 +133,22 @@ function parseJob(row: GenerationJobRow | null): GenerationJob | null {
   }
 }
 
-export async function getGenerationJob(generationId: string, ownerId: string) {
+export async function readGenerationJob(generationId: string, ownerId: string): Promise<GenerationJobRead> {
   const db = await getD1();
-  if (!db || !generationId || !ownerId || !(await ensureSchema(db))) return null;
+  if (!db || !generationId || !ownerId || !(await ensureSchema(db))) return { status: "unavailable" };
   try {
     const row = await db.prepare("SELECT generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at, created_at, updated_at FROM generation_jobs WHERE generation_id = ? AND owner_id = ? LIMIT 1")
       .bind(generationId, ownerId)
       .first<GenerationJobRow>();
-    return parseJob(row ?? null);
+    return { status: "available", job: parseJob(row ?? null) };
   } catch {
-    return null;
+    return { status: "unavailable" };
   }
+}
+
+export async function getGenerationJob(generationId: string, ownerId: string) {
+  const result = await readGenerationJob(generationId, ownerId);
+  return result.status === "available" ? result.job : null;
 }
 
 export async function listGenerationJobs(ownerId: string, limit = 20) {
@@ -169,7 +177,6 @@ export async function claimGenerationBatch(input: {
   const db = await getD1();
   if (!db || !input.generationId || !input.ownerId || !(await ensureSchema(db))) return { status: "unavailable" };
   const token = crypto.randomUUID();
-  const staleBefore = new Date(Date.now() - generationLeaseMs).toISOString();
   if (serializedBytes(input.checkpoint) > maxPersistedJsonBytes) return { status: "unavailable" };
 
   try {
@@ -195,7 +202,7 @@ export async function claimGenerationBatch(input: {
         UPDATE generation_jobs
         SET next_batch = ?, active_batch = ?, active_token = ?, active_started_at = CURRENT_TIMESTAMP, status = 'running', error_text = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE generation_id = ? AND owner_id = ? AND next_batch = ? AND status = 'failed'
-          AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < ?)
+          AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))
       `).bind(
         input.expectedBatch,
         input.expectedBatch,
@@ -203,7 +210,6 @@ export async function claimGenerationBatch(input: {
         input.generationId,
         input.ownerId,
         input.expectedBatch + 1,
-        staleBefore,
       ).run()
       : null;
     if ((rewound?.meta?.changes ?? 0) > 0) return { status: "claimed", token };
@@ -212,14 +218,13 @@ export async function claimGenerationBatch(input: {
       UPDATE generation_jobs
       SET active_batch = ?, active_token = ?, active_started_at = CURRENT_TIMESTAMP, status = 'running', error_text = NULL, updated_at = CURRENT_TIMESTAMP
       WHERE generation_id = ? AND owner_id = ? AND next_batch = ?
-        AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < ?)
+        AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))
     `).bind(
       input.expectedBatch,
       token,
       input.generationId,
       input.ownerId,
       input.expectedBatch,
-      staleBefore,
     ).run();
     if ((updated.meta?.changes ?? 0) > 0) return { status: "claimed", token };
 

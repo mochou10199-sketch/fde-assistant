@@ -26,7 +26,7 @@ import {
 import type { Project } from "../../lib/project-types";
 import { auditProject } from "../../lib/readiness";
 import { authenticationFailure, getRequestOwnerId, isJsonObject, isLocalRequest, isProductionRuntime, jsonResponse, MAX_GENERATE_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
-import { claimGenerationBatch, getGenerationJob, listGenerationJobs, saveGenerationJob, type GenerationBatchClaim } from "../../lib/generation-store";
+import { claimGenerationBatch, getGenerationJob, listGenerationJobs, readGenerationJob, saveGenerationJob, type GenerationBatchClaim } from "../../lib/generation-store";
 
 const pipelineStages = [
   "foundation",
@@ -308,6 +308,7 @@ function replayGenerationBatch(generationId: string, stage: PipelineStage, docum
     stage,
     stageLabel,
     completedStageCount: completedStageCountForBatch(nextBatch),
+    checkpointPersisted: true,
     checkpoint: job.checkpoint,
     ...(job.project ? { project: job.project } : {}),
   });
@@ -2039,28 +2040,28 @@ function pipelineProgress(stage: PipelineStage) {
 async function executePipelineStage(config: ResolvedLlmConfig, idea: string, stage: PipelineStage, checkpoint: Record<string, unknown>, documentIndex?: number, signal?: AbortSignal) {
   let patch: Record<string, unknown>;
   if (stage === "foundation") {
-    patch = await callValidatedBatch(config, stage, foundationPrompt(idea), foundationIssues, { maxTokens: 4_000, timeoutMs: 60_000 });
+    patch = await callValidatedBatch(config, stage, foundationPrompt(idea), foundationIssues, { maxTokens: 4_000, timeoutMs: 60_000, signal });
   } else if (stage === "people") {
     if (foundationIssues(checkpoint).length > 0) throw new BatchValidationError(stage, [issue("checkpoint.foundation", "invalid", "需求骨架检查点缺失或不完整")]);
-    const result = await callValidatedBatch(config, stage, peoplePrompt(idea, checkpoint), peopleIssues, { maxTokens: 5_000, timeoutMs: 60_000 });
+    const result = await callValidatedBatch(config, stage, peoplePrompt(idea, checkpoint), peopleIssues, { maxTokens: 5_000, timeoutMs: 60_000, signal });
     patch = { users: result.users, decomposition: { actors: result.actors } };
   } else if (stage === "scenarios") {
     if (peopleIssues({ actors: isRecord(checkpoint.decomposition) ? checkpoint.decomposition.actors : undefined, users: checkpoint.users }).length > 0) throw new BatchValidationError(stage, [issue("checkpoint.people", "invalid", "角色与用户检查点缺失或不完整")]);
-    const result = await callValidatedBatch(config, stage, scenariosPrompt(idea, checkpoint), scenariosIssues, { maxTokens: 6_000, timeoutMs: 75_000 });
+    const result = await callValidatedBatch(config, stage, scenariosPrompt(idea, checkpoint), scenariosIssues, { maxTokens: 6_000, timeoutMs: 75_000, signal });
     patch = { decomposition: { scenarios: result.scenarios, acceptanceCriteria: result.acceptanceCriteria } };
   } else if (stage === "flow") {
     if (!normalizeProject(checkpoint, idea, false, false, "discovery")) throw new BatchValidationError(stage, [issue("checkpoint.discovery", "invalid", "需求阶段检查点未通过完整校验")]);
-    patch = await callValidatedBatch(config, stage, flowBatchPrompt(idea, checkpoint), flowIssues, { maxTokens: 6_000, timeoutMs: 75_000 });
+    patch = await callValidatedBatch(config, stage, flowBatchPrompt(idea, checkpoint), flowIssues, { maxTokens: 6_000, timeoutMs: 75_000, signal });
   } else if (stage === "features") {
     if (flowIssues({ flow: checkpoint.flow }).length > 0) throw new BatchValidationError(stage, [issue("checkpoint.flow", "invalid", "核心流程检查点缺失或不完整")]);
-    patch = await callValidatedBatch(config, stage, featuresBatchPrompt(idea, checkpoint), featureIssues, { maxTokens: 7_000, timeoutMs: 90_000 });
+    patch = await callValidatedBatch(config, stage, featuresBatchPrompt(idea, checkpoint), featureIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal });
   } else if (stage === "prototype") {
     if (featureIssues({ features: checkpoint.features }).length > 0) throw new BatchValidationError(stage, [issue("checkpoint.features", "invalid", "MVP 功能检查点缺失或不完整")]);
-    patch = await callValidatedBatch(config, stage, prototypeBatchPrompt(idea, checkpoint), prototypeIssues, { maxTokens: 7_000, timeoutMs: 90_000 });
+    patch = await callValidatedBatch(config, stage, prototypeBatchPrompt(idea, checkpoint), prototypeIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal });
   } else if (stage === "tech") {
     const product = normalizeProject(checkpoint, idea, false, false);
     if (!product) throw new BatchValidationError(stage, [issue("checkpoint.experience", "invalid", "产品设计检查点未通过完整校验")]);
-    const result = await callValidatedBatch(config, stage, techPrompt(idea, product), techIssues, { maxTokens: 7_000, timeoutMs: 90_000 });
+    const result = await callValidatedBatch(config, stage, techPrompt(idea, product), techIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal });
     patch = { tech: isRecord(result.tech) ? result.tech : result };
   } else {
     const product = normalizeProject(checkpoint, idea, false);
@@ -2086,7 +2087,7 @@ async function executePipelineStage(config: ResolvedLlmConfig, idea: string, sta
       testing: engineering.testing,
     };
     if (stage === "engineering-document-registry") {
-      const result = await callValidatedBatch(config, stage, documentRegistryPrompt(idea, product), documentBriefIssues, { maxTokens: 7_000, timeoutMs: 90_000 });
+      const result = await callValidatedBatch(config, stage, documentRegistryPrompt(idea, product), documentBriefIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal });
       patch = materializeDocumentRegistry(result);
     } else if (stage === "engineering-document") {
       const registry = asRecordArray(engineering.documentRegistry);
@@ -2102,18 +2103,18 @@ async function executePipelineStage(config: ResolvedLlmConfig, idea: string, sta
         ...asRecordArray(engineering.architectureDecisions).map((item) => asString(item.id)),
       ].filter(Boolean);
       const referenceSet = new Set(availableReferences);
-      const result = await callValidatedBatch(config, stage, singleDocumentPrompt(idea, product, plan, availableReferences), (value) => singleDocumentIssues(value, plan, referenceSet), { maxTokens: 8_000, timeoutMs: 90_000 });
+      const result = await callValidatedBatch(config, stage, singleDocumentPrompt(idea, product, plan, availableReferences), (value) => singleDocumentIssues(value, plan, referenceSet), { maxTokens: 8_000, timeoutMs: 90_000, signal });
       const document = assembleEngineeringDocument(result);
       const existingDocuments = asRecordArray(engineering.documents).filter((item) => asString(item.id) !== document.id);
       const documentsById = new Map([...existingDocuments, document as unknown as Record<string, unknown>].map((item) => [asString(item.id), item]));
       const documents = registry.map((item) => documentsById.get(asString(item.id))).filter((item): item is Record<string, unknown> => Boolean(item));
       patch = { engineering: { documents } };
     } else if (stage === "engineering-system") {
-      patch = await callValidatedBatch(config, stage, engineeringSystemPrompt(idea, JSON.stringify(productContext)), (value) => engineeringBatchIssues(value, stage), { maxTokens: 16_000, timeoutMs: 120_000, normalize: normalizeEngineeringSystemCandidate });
+      patch = await callValidatedBatch(config, stage, engineeringSystemPrompt(idea, JSON.stringify(productContext)), (value) => engineeringBatchIssues(value, stage), { maxTokens: 16_000, timeoutMs: 120_000, signal, normalize: normalizeEngineeringSystemCandidate });
     } else if (stage === "engineering-quality") {
-      patch = await callValidatedBatch(config, stage, engineeringQualityPrompt(idea, JSON.stringify(productContext), JSON.stringify(coreEngineering)), (value) => engineeringBatchIssues(value, stage), { maxTokens: 14_000, timeoutMs: 120_000 });
+      patch = await callValidatedBatch(config, stage, engineeringQualityPrompt(idea, JSON.stringify(productContext), JSON.stringify(coreEngineering)), (value) => engineeringBatchIssues(value, stage), { maxTokens: 14_000, timeoutMs: 120_000, signal });
     } else if (stage === "engineering-operations") {
-      patch = await callValidatedBatch(config, stage, engineeringOperationsPrompt(idea, JSON.stringify(productContext), JSON.stringify(coreEngineering), JSON.stringify(qualityEngineering)), (value) => engineeringBatchIssues(value, stage), { maxTokens: 14_000, timeoutMs: 120_000 });
+      patch = await callValidatedBatch(config, stage, engineeringOperationsPrompt(idea, JSON.stringify(productContext), JSON.stringify(coreEngineering), JSON.stringify(qualityEngineering)), (value) => engineeringBatchIssues(value, stage), { maxTokens: 14_000, timeoutMs: 120_000, signal });
     } else {
       const initialProject = normalizeProject(checkpoint, idea);
       if (!initialProject) throw new BatchValidationError(stage, [issue("checkpoint.engineering", "invalid", "完整工程检查点未通过结构校验")]);
@@ -2157,6 +2158,9 @@ export async function POST(request: Request) {
   }
   if (body.checkpoint !== undefined && !isJsonObject(body.checkpoint)) {
     return jsonResponse({ mode: "fallback", error: "checkpoint 必须是 JSON 对象。" }, { status: 400 });
+  }
+  if (isProductionRuntime() && !isLocalRequest(request) && body.stage === undefined) {
+    return jsonResponse({ mode: "fallback", error: "生产环境必须使用可恢复的分批生成入口，请重新开始生成。" }, { status: 400 });
   }
   const generationId = typeof body.generationId === "string" ? body.generationId.trim() : "";
   const ownerId = getRequestOwnerId(request);
@@ -2237,6 +2241,7 @@ export async function POST(request: Request) {
         stage,
         stageLabel,
         completedStageCount: progress.completedStageCount,
+        checkpointPersisted: Boolean(claim),
         checkpoint: result.checkpoint,
         ...(result.project ? { project: result.project } : {}),
       });
@@ -2398,7 +2403,11 @@ export async function GET(request: Request) {
   }
 
   if (generationId) {
-    const job = await getGenerationJob(generationId, ownerId);
+    const readResult = await readGenerationJob(generationId, ownerId);
+    if (readResult.status === "unavailable") {
+      return jsonResponse({ mode: "fallback", error: "生成任务存储暂时不可用，请稍后重试。" }, { status: 503 });
+    }
+    const job = readResult.job;
     if (!job) return jsonResponse({ error: "找不到属于当前用户的生成任务。" }, { status: 404 });
     return jsonResponse({
       generationId: job.generationId,

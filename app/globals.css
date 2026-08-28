@@ -394,6 +394,18 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .generation-phase.is-current { color: var(--blue-deep); }
 .generation-phase.is-current span { background: var(--blue-soft); color: var(--blue); }
 
+.server-recovery-card { display: grid; gap: 14px; margin-bottom: 22px; padding: 18px 20px; border: 1px solid #f0d5a8; border-radius: 14px; background: #fffaf0; box-shadow: 0 10px 30px rgba(120, 81, 26, .05); }
+.server-recovery-card h3 { margin: 5px 0 4px; font-size: 14px; }
+.server-recovery-card p { margin: 0; color: #8b7554; font-size: 11px; line-height: 1.55; }
+.server-recovery-list { display: grid; gap: 8px; }
+.server-recovery-item { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 12px; border: 1px solid #f1dfbe; border-radius: 10px; background: rgba(255, 255, 255, .76); }
+.server-recovery-item > div { display: grid; min-width: 0; gap: 3px; }
+.server-recovery-item strong { overflow: hidden; color: var(--ink); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.server-recovery-item span, .server-recovery-item small { overflow: hidden; color: #8b7554; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.server-recovery-item small { color: #a06d62; }
+.text-button { width: fit-content; padding: 0; border: 0; background: transparent; color: #987a4d; font-size: 11px; font-weight: 800; }
+.text-button:hover { color: #6f5128; }
+
 .empty-stage, .generating-stage { display: grid; min-height: 365px; align-content: center; justify-items: center; padding: 40px 20px; text-align: center; }
 .empty-stage-icon { display: grid; width: 48px; height: 48px; margin-bottom: 16px; place-items: center; border: 1px solid #bfd4fb; border-radius: 14px; background: var(--blue-soft); color: var(--blue-deep); font-size: 13px; font-weight: 900; }
 .empty-stage h3, .generating-stage h3 { margin: 0 0 9px; font-size: 22px; letter-spacing: -.03em; }
@@ -433,6 +445,8 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .stage-actions { display: block; }
   .stage-action-buttons { margin-top: 13px; }
   .stage-action-buttons .confirm-button { flex: 1; }
+  .server-recovery-item { align-items: stretch; flex-direction: column; }
+  .server-recovery-item .ghost-button { justify-content: center; }
 }
 
 .side-rail { overflow-y: auto; }
