@@ -1,0 +1,278 @@
+export type GenerationJobStatus = "running" | "failed" | "succeeded";
+
+export type GenerationJob = {
+  generationId: string;
+  ownerId: string;
+  idea: string;
+  model: string;
+  nextBatch: number;
+  checkpoint: Record<string, unknown>;
+  project: Record<string, unknown> | null;
+  status: GenerationJobStatus;
+  error: string | null;
+  activeBatch: number | null;
+  activeToken: string | null;
+  activeStartedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type GenerationBatchClaim =
+  | { status: "claimed"; token: string }
+  | { status: "already_complete"; job: GenerationJob }
+  | { status: "busy"; job: GenerationJob }
+  | { status: "conflict"; job: GenerationJob | null }
+  | { status: "unavailable" };
+
+type GenerationJobRow = {
+  generation_id: string;
+  owner_id: string;
+  idea: string;
+  model: string;
+  next_batch: number;
+  checkpoint_json: string;
+  project_json: string | null;
+  status: GenerationJobStatus;
+  error_text: string | null;
+  active_batch: number | null;
+  active_token: string | null;
+  active_started_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+let schemaReady: Promise<boolean> | null = null;
+const generationLeaseMs = 5 * 60 * 1_000;
+const maxPersistedJsonBytes = 8 * 1024 * 1024;
+const maxGenerationErrorLength = 2_000;
+
+function serializedBytes(value: unknown) {
+  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+}
+
+async function getD1(): Promise<D1Database | null> {
+  try {
+    const workerModule = await import("cloudflare:workers") as unknown as { env?: { DB?: D1Database } };
+    const runtimeEnv = workerModule.env;
+    return runtimeEnv?.DB ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function ensureSchema(db: D1Database) {
+  if (!schemaReady) {
+    schemaReady = (async () => {
+      await db.prepare(`
+      CREATE TABLE IF NOT EXISTS generation_jobs (
+        generation_id TEXT PRIMARY KEY NOT NULL,
+        owner_id TEXT NOT NULL,
+        idea TEXT NOT NULL,
+        model TEXT NOT NULL,
+        next_batch INTEGER NOT NULL DEFAULT 0,
+        checkpoint_json TEXT NOT NULL,
+        project_json TEXT,
+        status TEXT NOT NULL,
+        error_text TEXT,
+        active_batch INTEGER,
+        active_token TEXT,
+        active_started_at TEXT,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `).run();
+      // Older local databases may predate the lease columns. Migrations remain
+      // the deployment source of truth; these no-op ALTERs keep local upgrades safe.
+      for (const column of [
+        ["active_batch", "INTEGER"],
+        ["active_token", "TEXT"],
+        ["active_started_at", "TEXT"],
+      ]) {
+        await db.prepare(`ALTER TABLE generation_jobs ADD COLUMN ${column[0]} ${column[1]}`).run().catch(() => undefined);
+      }
+      await db.prepare("CREATE INDEX IF NOT EXISTS generation_jobs_owner_updated_idx ON generation_jobs(owner_id, updated_at DESC)").run();
+      return true;
+    })().catch(() => {
+      schemaReady = null;
+      return false;
+    });
+  }
+  return schemaReady;
+}
+
+function parseJob(row: GenerationJobRow | null): GenerationJob | null {
+  if (!row || !row.generation_id || !row.owner_id || !row.idea || !row.model) return null;
+  try {
+    const checkpoint = JSON.parse(row.checkpoint_json) as unknown;
+    const project = row.project_json ? JSON.parse(row.project_json) as unknown : null;
+    if (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint)) return null;
+    if (project !== null && (!project || typeof project !== "object" || Array.isArray(project))) return null;
+    if (!Number.isInteger(row.next_batch) || !["running", "failed", "succeeded"].includes(row.status)) return null;
+    if (row.active_batch !== null && !Number.isInteger(row.active_batch)) return null;
+    return {
+      generationId: row.generation_id,
+      ownerId: row.owner_id,
+      idea: row.idea,
+      model: row.model,
+      nextBatch: row.next_batch,
+      checkpoint: checkpoint as Record<string, unknown>,
+      project: project as Record<string, unknown> | null,
+      status: row.status,
+      error: row.error_text,
+      activeBatch: row.active_batch,
+      activeToken: row.active_token,
+      activeStartedAt: row.active_started_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getGenerationJob(generationId: string, ownerId: string) {
+  const db = await getD1();
+  if (!db || !generationId || !ownerId || !(await ensureSchema(db))) return null;
+  try {
+    const row = await db.prepare("SELECT generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at, created_at, updated_at FROM generation_jobs WHERE generation_id = ? AND owner_id = ? LIMIT 1")
+      .bind(generationId, ownerId)
+      .first<GenerationJobRow>();
+    return parseJob(row ?? null);
+  } catch {
+    return null;
+  }
+}
+
+export async function listGenerationJobs(ownerId: string, limit = 20) {
+  const db = await getD1();
+  if (!db || !ownerId || !(await ensureSchema(db))) return null;
+  try {
+    await db.prepare("DELETE FROM generation_jobs WHERE updated_at < datetime('now', '-30 days')").run();
+    const rows = await db.prepare("SELECT generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at, created_at, updated_at FROM generation_jobs WHERE owner_id = ? ORDER BY updated_at DESC LIMIT ?")
+      .bind(ownerId, Math.max(1, Math.min(50, Math.trunc(limit))))
+      .all<GenerationJobRow>();
+    return (rows.results ?? []).map((row) => parseJob(row)).filter((job): job is GenerationJob => Boolean(job));
+  } catch {
+    return null;
+  }
+}
+
+export async function claimGenerationBatch(input: {
+  generationId: string;
+  ownerId: string;
+  idea: string;
+  model: string;
+  expectedBatch: number;
+  checkpoint: Record<string, unknown>;
+}) : Promise<GenerationBatchClaim> {
+  const db = await getD1();
+  if (!db || !input.generationId || !input.ownerId || !(await ensureSchema(db))) return { status: "unavailable" };
+  const token = crypto.randomUUID();
+  const staleBefore = new Date(Date.now() - generationLeaseMs).toISOString();
+  if (serializedBytes(input.checkpoint) > maxPersistedJsonBytes) return { status: "unavailable" };
+
+  try {
+    await db.prepare("DELETE FROM generation_jobs WHERE updated_at < datetime('now', '-30 days')").run();
+    const inserted = await db.prepare(`
+      INSERT INTO generation_jobs (generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, 'running', NULL, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(generation_id) DO NOTHING
+    `).bind(
+      input.generationId,
+      input.ownerId,
+      input.idea,
+      input.model,
+      input.expectedBatch,
+      JSON.stringify(input.checkpoint),
+      input.expectedBatch,
+      token,
+    ).run();
+    if ((inserted.meta?.changes ?? 0) > 0) return { status: "claimed", token };
+
+    const updated = await db.prepare(`
+      UPDATE generation_jobs
+      SET active_batch = ?, active_token = ?, active_started_at = CURRENT_TIMESTAMP, status = 'running', error_text = NULL, updated_at = CURRENT_TIMESTAMP
+      WHERE generation_id = ? AND owner_id = ? AND next_batch = ?
+        AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < ?)
+    `).bind(
+      input.expectedBatch,
+      token,
+      input.generationId,
+      input.ownerId,
+      input.expectedBatch,
+      staleBefore,
+    ).run();
+    if ((updated.meta?.changes ?? 0) > 0) return { status: "claimed", token };
+
+    const job = await getGenerationJob(input.generationId, input.ownerId);
+    if (!job) return { status: "conflict", job: null };
+    if (job.nextBatch > input.expectedBatch) return { status: "already_complete", job };
+    if (job.activeBatch === input.expectedBatch && job.activeToken) return { status: "busy", job };
+    return { status: "conflict", job };
+  } catch {
+    return { status: "unavailable" };
+  }
+}
+
+export async function saveGenerationJob(job: Omit<GenerationJob, "createdAt" | "updatedAt">, claim?: { expectedBatch: number; token: string }) {
+  const db = await getD1();
+  if (!db || !job.generationId || !job.ownerId || !(await ensureSchema(db))) return false;
+  const checkpointJson = JSON.stringify(job.checkpoint);
+  const projectJson = job.project ? JSON.stringify(job.project) : null;
+  if (new TextEncoder().encode(checkpointJson).byteLength + (projectJson ? new TextEncoder().encode(projectJson).byteLength : 0) > maxPersistedJsonBytes) return false;
+  const error = job.error ? job.error.slice(0, maxGenerationErrorLength) : null;
+  try {
+    if (claim) {
+      const result = await db.prepare(`
+        UPDATE generation_jobs
+        SET idea = ?, model = ?, next_batch = ?, checkpoint_json = ?, project_json = ?, status = ?, error_text = ?, active_batch = NULL, active_token = NULL, active_started_at = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE generation_id = ? AND owner_id = ? AND next_batch = ? AND active_batch = ? AND active_token = ?
+      `).bind(
+        job.idea,
+        job.model,
+        job.nextBatch,
+        checkpointJson,
+        projectJson,
+        job.status,
+        error,
+        job.generationId,
+        job.ownerId,
+        claim.expectedBatch,
+        claim.expectedBatch,
+        claim.token,
+      ).run();
+      return (result.meta?.changes ?? 0) > 0;
+    }
+
+    await db.prepare(`
+      INSERT INTO generation_jobs (generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+      ON CONFLICT(generation_id) DO UPDATE SET
+        owner_id = excluded.owner_id,
+        idea = excluded.idea,
+        model = excluded.model,
+        next_batch = excluded.next_batch,
+        checkpoint_json = excluded.checkpoint_json,
+        project_json = excluded.project_json,
+        status = excluded.status,
+        error_text = excluded.error_text,
+        active_batch = NULL,
+        active_token = NULL,
+        active_started_at = NULL,
+        updated_at = CURRENT_TIMESTAMP
+    `).bind(
+      job.generationId,
+      job.ownerId,
+      job.idea,
+      job.model,
+      job.nextBatch,
+      checkpointJson,
+      projectJson,
+      job.status,
+      error,
+    ).run();
+    return true;
+  } catch {
+    return false;
+  }
+}

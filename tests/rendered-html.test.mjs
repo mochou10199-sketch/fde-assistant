@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+
+async function render() {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+
+  return worker.fetch(
+    new Request("http://localhost/", {
+      headers: { accept: "text/html" },
+    }),
+    {
+      ASSETS: {
+        fetch: async () => new Response("Not found", { status: 404 }),
+      },
+    },
+    {
+      waitUntil() {},
+      passThroughOnException() {},
+    },
+  );
+}
+
+async function callApi(path, body) {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}-${Math.random()}`);
+  const { default: worker } = await import(workerUrl.href);
+  return worker.fetch(
+    new Request(`http://localhost${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    {
+      ASSETS: {
+        fetch: async () => new Response("Not found", { status: 404 }),
+      },
+    },
+    {
+      waitUntil() {},
+      passThroughOnException() {},
+    },
+  );
+}
+
+test("server-renders the FDE assistant workbench", async () => {
+  const response = await render();
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
+
+  const html = await response.text();
+  assert.match(html, /<title>FDE助手<\/title>/i);
+  assert.match(html, /FDE助手/);
+  assert.match(html, /需求拆解/);
+  assert.match(html, /项目说明/);
+  assert.match(html, /目标用户/);
+  assert.match(html, /可点击原型/);
+  assert.match(html, /技术可行性/);
+  assert.match(html, /生成项目落地包/);
+  assert.match(html, /生成状态/);
+  assert.match(html, /等待你的输入/);
+  assert.match(html, /大模型配置/);
+  assert.match(html, /自动识别配置/);
+  assert.match(html, /测试连接/);
+  assert.match(html, /最近调用状态/);
+  assert.match(html, /模型名称/);
+  assert.doesNotMatch(html, /codex-preview/i);
+});
+
+test("keeps AI access server-side and documents local configuration", async () => {
+  const [route, generateRoute, llm, component, markdown, readiness, config, packageJson] = await Promise.all([
+    readFile(new URL("../app/api/ask/route.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/api/generate/route.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/lib/llm.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/components/FDEWorkbench.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/lib/markdown-export.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/lib/readiness.ts", import.meta.url), "utf8"),
+    readFile(new URL("../.env.example", import.meta.url), "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(route, /testOnly/);
+  assert.match(route, /mode: "model"/);
+  assert.match(route, /合法 JSON 对象/);
+  assert.match(generateRoute, /callLanguageModel/);
+  assert.match(generateRoute, /normalizeProject/);
+  assert.match(generateRoute, /decomposition/);
+  assert.match(generateRoute, /engineering/);
+  assert.match(generateRoute, /productPrompt/);
+  assert.match(generateRoute, /engineeringDocumentsPrompt/);
+  assert.match(generateRoute, /engineeringSystemPrompt/);
+  assert.match(generateRoute, /engineeringQualityPrompt/);
+  assert.match(generateRoute, /engineeringOperationsPrompt/);
+  assert.match(generateRoute, /callStructuredJson/);
+  assert.match(generateRoute, /documentBlueprints/);
+  assert.match(generateRoute, /documentBriefs/);
+  assert.match(generateRoute, /materializeDocumentRegistry/);
+  assert.match(generateRoute, /failureKind/);
+  assert.match(generateRoute, /version/);
+  assert.match(generateRoute, /apiContracts/);
+  assert.match(generateRoute, /stateModels/);
+  assert.match(generateRoute, /nonFunctionalRequirements/);
+  assert.match(generateRoute, /traceability/);
+  assert.match(generateRoute, /auditProject/);
+  assert.match(generateRoute, /auditAndReviseProject/);
+  assert.match(generateRoute, /开发准入审计/);
+  assert.match(generateRoute, /export async function GET/);
+  assert.match(generateRoute, /claimGenerationBatch/);
+  assert.match(generateRoute, /checkpointPromptContext/);
+  assert.match(generateRoute, /nextBatch/);
+  assert.match(generateRoute, /userStory/);
+  assert.match(generateRoute, /systemActions/);
+  assert.match(generateRoute, /expectedEvidence/);
+  assert.match(generateRoute, /definitionOfDone/);
+  assert.match(generateRoute, /DOCS-DEPTH/);
+  assert.match(generateRoute, /implementationMarkers/);
+  assert.match(generateRoute, /hasImplementationDetail/);
+  assert.match(generateRoute, /不要压缩为一句空泛描述/);
+  assert.match(llm, /process\.env\.OPENAI_API_KEY/);
+  assert.match(llm, /https:\/\/api\.openai\.com\/v1\/responses/);
+  assert.match(llm, /anthropic-version/);
+  assert.match(llm, /8_000/);
+  assert.match(llm, /response_format/);
+  assert.match(llm, /thinking/);
+  assert.match(llm, /鉴权失败/);
+  assert.match(llm, /模型接口路径不存在/);
+  assert.match(llm, /无法连接模型接口/);
+  assert.match(component, /deepseek-v4-flash/);
+  assert.match(component, /normalizeModelName/);
+  assert.match(component, /probeModelConnection/);
+  assert.match(component, /正在自动执行生成前连接检查/);
+  assert.match(component, /通过后将自动从第/);
+  assert.match(component, /生成检查点未被清除/);
+  assert.match(component, /模型连接正常；当前批次因/);
+  assert.match(component, /data\.failureKind === "connection_error"/);
+  assert.match(component, /function resetForNewGeneration/);
+  assert.match(component, /重新输入重新生成/);
+  assert.match(component, /清除上一次生成结果和检查点/);
+  assert.match(component, /error-stage-actions/);
+  assert.match(component, /<ErrorStage /);
+  const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
+  assert.ok(generateProjectSource.indexOf("generationCheckpointStorageKey") < generateProjectSource.indexOf("if (!modelConfig.configured)"), "生成前必须先恢复检查点，再检查模型配置");
+  const preflightGuardSource = generateProjectSource.slice(generateProjectSource.indexOf('if (modelTestStatus !== "model")'), generateProjectSource.indexOf("const requestController = new AbortController()"));
+  assert.doesNotMatch(preflightGuardSource, /setCompletedStageCount\(0\)/, "自动预检失败不得清空已恢复进度");
+  assert.doesNotMatch(preflightGuardSource, /setProject\(emptyProject/, "自动预检失败不得覆盖已恢复项目状态");
+  assert.match(component, /不会使用演示数据生成报告/);
+  assert.match(component, /导出 Markdown 包/);
+  assert.match(component, /createMarkdownDocuments/);
+  assert.match(component, /开发准入审查/);
+  assert.match(component, /canExport/);
+  assert.doesNotMatch(component, /导出 Word/);
+  assert.doesNotMatch(component, /createProjectDocx/);
+  assert.equal((component.match(/<span>接口地址<\/span>/g) ?? []).length, 1);
+  assert.match(generateRoute, /模型生成（基于客户输入，待确认）/);
+  assert.doesNotMatch(component, /天猫双 11/);
+  assert.match(markdown, /createMarkdownDocuments/);
+  assert.match(markdown, /createMarkdownZip/);
+  assert.match(markdown, /stages\//);
+  assert.match(markdown, /features\//);
+  assert.match(markdown, /TRACEABILITY/);
+  assert.match(markdown, /DEVELOPMENT-READINESS/);
+  assert.match(markdown, /renderReadiness/);
+  assert.match(markdown, /功能级验收标准/);
+  assert.match(markdown, /预期证据/);
+  assert.match(markdown, /完成定义/);
+  assert.match(markdown, /生命周期/);
+  assert.match(markdown, /未提供，待确认/);
+  assert.doesNotMatch(route, /project-query/);
+  assert.doesNotMatch(route, /resolveProjectQuestion/);
+  assert.match(config, /OPENAI_API_KEY=/);
+  assert.match(config, /OPENAI_BASE_URL=/);
+  assert.doesNotMatch(packageJson, /react-loading-skeleton/);
+  assert.doesNotMatch(route, /NEXT_PUBLIC_OPENAI_API_KEY/);
+  assert.match(readiness, /READINESS_THRESHOLD/);
+  assert.match(readiness, /DOCS-TRACE-COVERAGE/);
+  assert.match(readiness, /hasTaskCycle/);
+  assert.match(readiness, /DOCS-IMPLEMENTATION-DETAIL/);
+  assert.match(readiness, /DOCS-UNIQUE-CONTENT/);
+  assert.match(route, /isJsonObject/);
+  assert.match(generateRoute, /请求体必须是 JSON 对象/);
+});
+
+test("returns explicit local mode without credentials", async () => {
+  const previousKey = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  try {
+    const response = await callApi("/api/generate", {
+      idea: "做一个帮助小团队管理客户跟进的工具",
+      model: "test-model",
+      provider: "OpenAI 兼容接口",
+      baseUrl: "https://example.com/v1/chat/completions",
+      apiKey: "",
+    });
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.mode, "local");
+    assert.equal(payload.model, "test-model");
+    assert.equal(payload.project, undefined);
+  } finally {
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+  }
+});
+
+test("rejects null and array request bodies with a client error", async () => {
+  for (const path of ["/api/ask", "/api/generate"]) {
+    const response = await callApi(path, null);
+    assert.equal(response.status, 400, `${path} should reject null bodies`);
+    const payload = await response.json();
+    assert.match(payload.error, /JSON 对象/);
+  }
+
+  const response = await callApi("/api/ask", []);
+  assert.equal(response.status, 400);
+  assert.match((await response.json()).error, /JSON 对象/);
+});
+
+test("does not answer project facts without a real data source", async () => {
+  const response = await callApi("/api/ask", { question: "现在所有项目进展如何？" });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.mode, "local");
+  assert.equal(payload.result.kind, "no_data");
+  assert.deepEqual(payload.result.projects, []);
+  assert.match(payload.error, /未接入真实项目资料源/);
+});

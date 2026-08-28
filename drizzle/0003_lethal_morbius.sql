@@ -1,0 +1,1 @@
+CREATE INDEX `generation_jobs_owner_updated_idx` ON `generation_jobs` (`owner_id`,`updated_at`);

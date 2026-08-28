@@ -1,0 +1,288 @@
+import { isProductionRuntime } from "./request-security";
+
+export type LlmMode = "model" | "local" | "fallback";
+export type LlmProtocol = "responses" | "chat" | "anthropic";
+
+export type LlmConfigInput = {
+  model?: unknown;
+  provider?: unknown;
+  baseUrl?: unknown;
+  apiKey?: unknown;
+};
+
+export type ResolvedLlmConfig = {
+  model: string;
+  provider: string;
+  baseUrl: string;
+  apiKey: string;
+  endpoint: string;
+  protocol: LlmProtocol;
+  canCallWithoutKey: boolean;
+  signal?: AbortSignal;
+};
+
+export type LlmCallResult = {
+  text: string;
+  model: string;
+  provider: string;
+};
+
+const defaultModel = "gpt-5.6";
+const defaultOpenAiResponsesUrl = "https://api.openai.com/v1/responses";
+const defaultOpenAiChatUrl = "https://api.openai.com/v1/chat/completions";
+
+function stringValue(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function inferProvider(model: string) {
+  const normalized = model.toLowerCase();
+  if (/deepseek/.test(normalized)) return "DeepSeek";
+  if (/qwen|通义|dashscope/.test(normalized)) return "通义千问";
+  if (/claude|anthropic/.test(normalized)) return "Anthropic";
+  if (/gemini|google/.test(normalized)) return "Google Gemini";
+  if (/glm|智谱|chatglm/.test(normalized)) return "智谱 AI";
+  if (/kimi|moonshot/.test(normalized)) return "月之暗面";
+  if (/ollama|llama|mistral/.test(normalized)) return "Ollama 本地模型";
+  if (/gpt|openai|^o[1-9]/.test(normalized)) return "OpenAI";
+  return "OpenAI 兼容接口";
+}
+
+function isLocalHost(hostname: string) {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "host.docker.internal";
+}
+
+function allowedLlmHosts() {
+  const configured = stringValue(process.env.FDE_ALLOWED_LLM_HOSTS);
+  if (configured) return configured.split(",").map((host) => host.trim().toLowerCase()).filter(Boolean);
+  return [
+    "api.openai.com",
+    "api.deepseek.com",
+    "dashscope.aliyuncs.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "open.bigmodel.cn",
+    "api.moonshot.cn",
+  ];
+}
+
+function isAllowedLlmHost(hostname: string) {
+  const normalized = hostname.toLowerCase();
+  return allowedLlmHosts().some((allowed) => normalized === allowed || normalized.endsWith(`.${allowed}`));
+}
+
+function buildEndpoint(rawBaseUrl: string, provider: string): { endpoint: URL; protocol: LlmProtocol } {
+  let endpoint: URL;
+  try {
+    endpoint = new URL(rawBaseUrl);
+  } catch {
+    throw new Error("接口地址不是有效的 URL。");
+  }
+
+  if (!/^https?:$/.test(endpoint.protocol)) {
+    throw new Error("接口地址必须使用 HTTP 或 HTTPS。");
+  }
+  if (endpoint.protocol === "http:" && !isLocalHost(endpoint.hostname)) {
+    throw new Error("远程接口必须使用 HTTPS；HTTP 仅允许 localhost 本地模型。");
+  }
+
+  const path = endpoint.pathname.replace(/\/+$/, "");
+  const normalizedProvider = provider.toLowerCase();
+  const isAnthropic = /anthropic|claude/.test(normalizedProvider) || path.endsWith("/messages");
+  if (isAnthropic) {
+    if (!path || path.endsWith("/v1")) endpoint.pathname = `${path || "/v1"}/messages`;
+    return { endpoint, protocol: "anthropic" };
+  }
+
+  if (path.endsWith("/responses")) return { endpoint, protocol: "responses" };
+  if (!path || path.endsWith("/v1")) {
+    endpoint.pathname = `${path || "/v1"}/${normalizedProvider === "openai" ? "responses" : "chat/completions"}`;
+  }
+  return { endpoint, protocol: "chat" };
+}
+
+export function resolveLlmConfig(input: LlmConfigInput = {}, options: { allowBrowserCredentials?: boolean } = {}): ResolvedLlmConfig {
+  const allowBrowserCredentials = options.allowBrowserCredentials ?? !isProductionRuntime();
+  if (isProductionRuntime() && !allowBrowserCredentials && stringValue(input.apiKey)) {
+    throw new Error("生产环境不接受浏览器传入的 API Key，请改用服务端 OPENAI_API_KEY 配置。");
+  }
+  const model = stringValue(input.model) || stringValue(process.env.OPENAI_MODEL) || defaultModel;
+  const provider = stringValue(input.provider) || inferProvider(model);
+  const apiKey = isProductionRuntime() && !allowBrowserCredentials ? stringValue(process.env.OPENAI_API_KEY) : stringValue(input.apiKey) || stringValue(process.env.OPENAI_API_KEY);
+  const rawBaseUrl = stringValue(input.baseUrl) || stringValue(process.env.OPENAI_BASE_URL) || (provider === "OpenAI" ? defaultOpenAiResponsesUrl : defaultOpenAiChatUrl);
+  const { endpoint, protocol } = buildEndpoint(rawBaseUrl, provider);
+
+  if (isProductionRuntime() && !allowBrowserCredentials && !isAllowedLlmHost(endpoint.hostname)) {
+    throw new Error("生产环境模型接口不在允许列表中，请配置 FDE_ALLOWED_LLM_HOSTS 后再使用自定义服务。" );
+  }
+
+  return {
+    model,
+    provider,
+    baseUrl: rawBaseUrl,
+    apiKey,
+    endpoint: endpoint.toString(),
+    protocol,
+    canCallWithoutKey: isLocalHost(endpoint.hostname),
+  };
+}
+
+function contentToText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object" && "text" in item && typeof item.text === "string") return item.text;
+      return "";
+    })
+    .join("")
+    .trim();
+}
+
+function extractText(payload: unknown): string {
+  if (!payload || typeof payload !== "object") return "";
+  const record = payload as Record<string, unknown>;
+  if (typeof record.output_text === "string") return record.output_text.trim();
+
+  const choices = record.choices;
+  if (Array.isArray(choices) && choices[0] && typeof choices[0] === "object") {
+    const message = (choices[0] as Record<string, unknown>).message;
+    if (message && typeof message === "object") {
+      const text = contentToText((message as Record<string, unknown>).content);
+      if (text) return text;
+    }
+    const text = contentToText((choices[0] as Record<string, unknown>).text);
+    if (text) return text;
+  }
+
+  const content = contentToText(record.content);
+  if (content) return content;
+
+  const output = record.output;
+  if (Array.isArray(output)) {
+    const text = output
+      .flatMap((item) => item && typeof item === "object" && Array.isArray((item as Record<string, unknown>).content) ? (item as Record<string, unknown>).content as unknown[] : [])
+      .map((item) => item && typeof item === "object" && typeof (item as Record<string, unknown>).text === "string" ? (item as Record<string, unknown>).text as string : "")
+      .join("")
+      .trim();
+    if (text) return text;
+  }
+
+  return "";
+}
+
+function buildRequest(config: ResolvedLlmConfig, prompt: string, testOnly: boolean, maxTokensOverride?: number) {
+  const maxTokens = testOnly ? 80 : maxTokensOverride ?? 12000;
+  const isDeepSeekV4 = /deepseek-v4/.test(config.model.toLowerCase());
+  if (config.protocol === "anthropic") {
+    return {
+      headers: {
+        "Content-Type": "application/json",
+        ...(config.apiKey ? { "x-api-key": config.apiKey } : {}),
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: config.model,
+        max_tokens: maxTokens,
+        temperature: 0,
+        messages: [{ role: "user", content: prompt }],
+      }),
+    };
+  }
+
+  if (config.protocol === "responses") {
+    return {
+      headers: {
+        "Content-Type": "application/json",
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+      },
+      body: JSON.stringify({
+        model: config.model,
+        store: false,
+        input: prompt,
+        max_output_tokens: maxTokens,
+      }),
+    };
+  }
+
+  return {
+    headers: {
+      "Content-Type": "application/json",
+      ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+    },
+      body: JSON.stringify({
+        model: config.model,
+        temperature: 0,
+        max_tokens: maxTokens,
+        ...(isDeepSeekV4 ? { thinking: { type: "disabled" } } : {}),
+        ...(isDeepSeekV4 ? { response_format: { type: "json_object" } } : {}),
+        messages: [{ role: "user", content: prompt }],
+      }),
+  };
+}
+
+export function getLlmErrorMessage(error: unknown) {
+  return error instanceof Error ? error.message : "模型接口请求失败。";
+}
+
+export async function callLanguageModel(config: ResolvedLlmConfig, prompt: string, options: { testOnly?: boolean; maxTokens?: number; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<LlmCallResult> {
+  if (!config.apiKey && !config.canCallWithoutKey) {
+    throw new Error("没有可用的 API Key。");
+  }
+
+  const request = buildRequest(config, prompt, options.testOnly === true, options.maxTokens);
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? (options.testOnly ? 8_000 : 90_000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  const requestSignal = options.signal ?? config.signal;
+  const abortRequest = () => controller.abort(requestSignal?.reason);
+  if (requestSignal?.aborted) abortRequest();
+  else requestSignal?.addEventListener("abort", abortRequest, { once: true });
+
+  try {
+    const response = await fetch(config.endpoint, {
+      method: "POST",
+      headers: request.headers,
+      body: request.body,
+      signal: controller.signal,
+    });
+    const rawText = await response.text();
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        throw new Error(`鉴权失败（HTTP ${response.status}），请检查 API Key。`);
+      }
+      if (response.status === 404) {
+        throw new Error("模型接口路径不存在（HTTP 404），请检查接口地址和模型名称。");
+      }
+      if (response.status === 429) {
+        throw new Error("请求频率或额度受限（HTTP 429），请稍后重试或检查账户额度。");
+      }
+      if (response.status >= 500) {
+        throw new Error(`模型服务暂时不可用（HTTP ${response.status}）。`);
+      }
+      throw new Error(`模型接口返回 HTTP ${response.status}。`);
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawText);
+    } catch {
+      throw new Error("模型接口返回的不是有效 JSON。");
+    }
+    const text = extractText(payload);
+    if (!text) throw new Error("模型接口没有返回文本内容。");
+    return { text, model: config.model, provider: config.provider };
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      throw new Error(`模型接口请求超时（${Math.round(timeoutMs / 1000)} 秒）。请检查网络、接口地址、模型名称或代理设置。`);
+    }
+    if (error instanceof TypeError) {
+      throw new Error("无法连接模型接口，请检查网络、代理或接口地址。");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    requestSignal?.removeEventListener("abort", abortRequest);
+  }
+}
