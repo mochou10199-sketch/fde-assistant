@@ -2183,14 +2183,15 @@ export async function POST(request: Request) {
     if (storedJob && storedJob.idea !== idea) {
       return jsonResponse({ mode: "fallback", error: "generationId 已绑定到另一个项目想法，请重新开始生成。" }, { status: 409 });
     }
-    if (storedJob && storedJob.nextBatch > expectedBatch) return replayGenerationBatch(generationId, stage, documentIndex, storedJob);
+    const allowFailedAuditRewind = stage === "audit" && storedJob?.status === "failed" && storedJob.nextBatch === totalPipelineBatches;
+    if (storedJob && storedJob.nextBatch > expectedBatch && !allowFailedAuditRewind) return replayGenerationBatch(generationId, stage, documentIndex, storedJob);
     if (storedJob && storedJob.nextBatch < expectedBatch) {
       return jsonResponse({ mode: "error", generationId, retryable: true, error: `批次顺序无效，服务端正在等待第 ${storedJob.nextBatch + 1} 个批次。` }, { status: 409 });
     }
 
     let claim: Extract<GenerationBatchClaim, { status: "claimed" }> | null = null;
     if (generationId) {
-      const claimed = await claimGenerationBatch({ generationId, ownerId, idea, model: config.model, expectedBatch, checkpoint });
+      const claimed = await claimGenerationBatch({ generationId, ownerId, idea, model: config.model, expectedBatch, checkpoint, allowFailedAuditRewind });
       if (claimed.status === "already_complete") return replayGenerationBatch(generationId, stage, documentIndex, claimed.job);
       if (claimed.status === "busy") {
         return jsonResponse({ mode: "error", generationId, retryable: true, error: "当前生成批次正在处理，请稍后重试。" }, { status: 409, headers: { "Retry-After": "5" } });

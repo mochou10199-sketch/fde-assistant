@@ -102,7 +102,7 @@ function readSavedGeneration() {
     if (!raw) continue;
     try {
       const saved = JSON.parse(raw) as SavedGeneration;
-      if (saved && saved.idea && saved.model && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.checkpoint && typeof saved.checkpoint === "object") return saved;
+      if (saved && saved.idea && saved.model && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") return saved;
     } catch {
       // Try the next storage location without replacing a valid checkpoint.
     }
@@ -207,7 +207,8 @@ function clearSavedProject() {
 function resumeBatchIndex(saved: SavedGeneration) {
   const savedEngineering = saved.checkpoint.engineering;
   const hasDocumentRegistry = Boolean(savedEngineering && typeof savedEngineering === "object" && Array.isArray((savedEngineering as { documentRegistry?: unknown }).documentRegistry));
-  return saved.nextBatch >= 7 && !hasDocumentRegistry ? 7 : saved.nextBatch;
+  const boundedNextBatch = Math.min(saved.nextBatch, pipelineBatches.length - 1);
+  return boundedNextBatch >= 7 && !hasDocumentRegistry ? 7 : boundedNextBatch;
 }
 
 function createGenerationId() {
@@ -381,7 +382,7 @@ export function FDEWorkbench() {
         if (!listResponse.ok) return;
         const listPayload = await listResponse.json() as { jobs?: ServerGenerationSummary[] };
         const candidate = Array.isArray(listPayload.jobs)
-          ? listPayload.jobs.find((job) => job && (job.status === "failed" || job.status === "running") && Number.isInteger(job.nextBatch) && job.nextBatch > 0 && job.nextBatch < pipelineBatches.length && /^[A-Za-z0-9_-]{8,128}$/.test(job.generationId))
+          ? listPayload.jobs.find((job) => job && (job.status === "failed" || job.status === "running") && Number.isInteger(job.nextBatch) && job.nextBatch > 0 && job.nextBatch <= pipelineBatches.length && /^[A-Za-z0-9_-]{8,128}$/.test(job.generationId))
           : undefined;
         if (!candidate) return;
 
@@ -436,7 +437,7 @@ export function FDEWorkbench() {
       try {
         if (readSavedProject()) return;
         const saved = readSavedGeneration();
-        if (!saved || !saved.idea || !saved.model || !Number.isInteger(saved.nextBatch) || saved.nextBatch <= 0 || !saved.checkpoint || typeof saved.checkpoint !== "object") return;
+        if (!saved || !saved.idea || !saved.model || !Number.isInteger(saved.nextBatch) || saved.nextBatch <= 0 || saved.nextBatch > pipelineBatches.length || !saved.checkpoint || typeof saved.checkpoint !== "object") return;
         const batchIndex = resumeBatchIndex(saved);
         if (batchIndex <= 0 || batchIndex >= pipelineBatches.length) return;
         saveGenerationCheckpoint(saved);
@@ -592,7 +593,7 @@ export function FDEWorkbench() {
     let generationId = createGenerationId();
     try {
       const saved = readSavedGeneration();
-      if (saved && saved.idea === rawIdea && saved.model === modelConfig.model && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch < pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") {
+      if (saved && saved.idea === rawIdea && saved.model === modelConfig.model && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") {
         checkpoint = saved.checkpoint;
         startBatch = resumeBatchIndex(saved);
         generationId = saved.generationId && /^[A-Za-z0-9_-]{8,128}$/.test(saved.generationId) ? saved.generationId : generationId;

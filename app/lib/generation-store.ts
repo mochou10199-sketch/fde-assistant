@@ -164,6 +164,7 @@ export async function claimGenerationBatch(input: {
   model: string;
   expectedBatch: number;
   checkpoint: Record<string, unknown>;
+  allowFailedAuditRewind?: boolean;
 }) : Promise<GenerationBatchClaim> {
   const db = await getD1();
   if (!db || !input.generationId || !input.ownerId || !(await ensureSchema(db))) return { status: "unavailable" };
@@ -188,6 +189,24 @@ export async function claimGenerationBatch(input: {
       token,
     ).run();
     if ((inserted.meta?.changes ?? 0) > 0) return { status: "claimed", token };
+
+    const rewound = input.allowFailedAuditRewind
+      ? await db.prepare(`
+        UPDATE generation_jobs
+        SET next_batch = ?, active_batch = ?, active_token = ?, active_started_at = CURRENT_TIMESTAMP, status = 'running', error_text = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE generation_id = ? AND owner_id = ? AND next_batch = ? AND status = 'failed'
+          AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < ?)
+      `).bind(
+        input.expectedBatch,
+        input.expectedBatch,
+        token,
+        input.generationId,
+        input.ownerId,
+        input.expectedBatch + 1,
+        staleBefore,
+      ).run()
+      : null;
+    if ((rewound?.meta?.changes ?? 0) > 0) return { status: "claimed", token };
 
     const updated = await db.prepare(`
       UPDATE generation_jobs
