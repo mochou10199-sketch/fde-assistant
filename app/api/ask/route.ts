@@ -1,5 +1,5 @@
 import { callLanguageModel, getLlmErrorMessage, resolveLlmConfig, type LlmConfigInput } from "../../lib/llm";
-import { authenticationFailure, isJsonObject, isLocalRequest, jsonResponse, MAX_ASK_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
+import { authenticationFailure, isJsonObject, isLocalRequest, isProductionRuntime, jsonResponse, MAX_ASK_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
 
 type AskBody = LlmConfigInput & {
   question?: unknown;
@@ -57,10 +57,10 @@ export async function POST(request: Request) {
     return jsonResponse({
       result,
       assistantText: result.summary,
-      mode: "local",
+      mode: isProductionRuntime() && !isLocalRequest(request) ? "fallback" : "local",
       model: config.model,
       provider: config.provider,
-      error: "未配置 API Key，未调用远程模型。",
+      error: isProductionRuntime() && !isLocalRequest(request) ? "生产站点尚未配置服务端 OPENAI_API_KEY，未调用远程模型。" : "未配置 API Key，未调用远程模型。",
     });
   }
 

@@ -35,6 +35,10 @@ function stringValue(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
 }
 
+export function hasServerLlmCredential() {
+  return Boolean(stringValue(process.env.OPENAI_API_KEY));
+}
+
 function inferProvider(model: string) {
   const normalized = model.toLowerCase();
   if (/deepseek/.test(normalized)) return "DeepSeek";

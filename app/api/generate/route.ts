@@ -1,4 +1,4 @@
-import { callLanguageModel, getLlmErrorMessage, resolveLlmConfig, type LlmConfigInput, type ResolvedLlmConfig } from "../../lib/llm";
+import { callLanguageModel, getLlmErrorMessage, hasServerLlmCredential, resolveLlmConfig, type LlmConfigInput, type ResolvedLlmConfig } from "../../lib/llm";
 import { createDocumentRegistry, documentBlueprints, type DocumentBrief } from "../../lib/document-blueprints";
 import {
   engineeringContract,
@@ -2150,7 +2150,8 @@ export async function POST(request: Request) {
   }
 
   if (!config.apiKey && !config.canCallWithoutKey) {
-    return jsonResponse({ mode: "local", model: config.model, provider: config.provider, error: "未配置 API Key，未调用模型，未生成项目报告。" });
+    const hostedRuntime = isProductionRuntime() && !isLocalRequest(request);
+    return jsonResponse({ mode: hostedRuntime ? "fallback" : "local", model: config.model, provider: config.provider, error: hostedRuntime ? "生产站点尚未配置服务端 OPENAI_API_KEY，未调用模型，未生成项目报告。" : "未配置 API Key，未调用模型，未生成项目报告。" });
   }
 
   if (body.generationId !== undefined && (typeof body.generationId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(body.generationId.trim()))) {
@@ -2395,7 +2396,9 @@ export async function GET(request: Request) {
   if (rateError) return rateError;
 
   const ownerId = getRequestOwnerId(request);
-  if (!ownerId) return jsonResponse({ mode: "local", jobs: [], error: "当前环境未提供可用于恢复任务的用户身份。" });
+  const runtime = isProductionRuntime() && !isLocalRequest(request) ? "hosted" : "local";
+  const runtimeStatus = { runtime, serverModelConfigured: hasServerLlmCredential() };
+  if (!ownerId) return jsonResponse({ ...runtimeStatus, jobs: [], error: "当前环境未提供可用于恢复任务的用户身份。" });
 
   const generationId = new URL(request.url).searchParams.get("generationId")?.trim() ?? "";
   if (generationId && !/^[A-Za-z0-9_-]{8,128}$/.test(generationId)) {
@@ -2410,6 +2413,7 @@ export async function GET(request: Request) {
     const job = readResult.job;
     if (!job) return jsonResponse({ error: "找不到属于当前用户的生成任务。" }, { status: 404 });
     return jsonResponse({
+      ...runtimeStatus,
       generationId: job.generationId,
       idea: job.idea,
       model: job.model,
@@ -2425,9 +2429,10 @@ export async function GET(request: Request) {
 
   const jobs = await listGenerationJobs(ownerId);
   if (!jobs) {
-    return jsonResponse({ mode: "fallback", jobs: [], error: "生成任务存储暂时不可用。" }, { status: isProductionRuntime() ? 503 : 200 });
+    return jsonResponse({ ...runtimeStatus, mode: "fallback", jobs: [], error: "生成任务存储暂时不可用。" }, { status: isProductionRuntime() ? 503 : 200 });
   }
   return jsonResponse({
+    ...runtimeStatus,
     jobs: jobs.map((job) => ({
       generationId: job.generationId,
       idea: job.idea,

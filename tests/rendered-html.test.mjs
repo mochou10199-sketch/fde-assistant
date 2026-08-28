@@ -84,6 +84,7 @@ test("keeps AI access server-side and documents local configuration", async () =
 
   assert.match(route, /testOnly/);
   assert.match(route, /mode: "model"/);
+  assert.match(route, /生产站点尚未配置服务端 OPENAI_API_KEY/);
   assert.match(route, /合法 JSON 对象/);
   assert.match(generateRoute, /callLanguageModel/);
   assert.match(generateRoute, /normalizeProject/);
@@ -123,6 +124,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(generateRoute, /hasImplementationDetail/);
   assert.match(generateRoute, /不要压缩为一句空泛描述/);
   assert.match(llm, /process\.env\.OPENAI_API_KEY/);
+  assert.match(llm, /hasServerLlmCredential/);
   assert.match(llm, /https:\/\/api\.openai\.com\/v1\/responses/);
   assert.match(llm, /anthropic-version/);
   assert.match(llm, /8_000/);
@@ -148,6 +150,10 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /firstUnconfirmedStageIndex/);
   assert.match(component, /重新审计修改/);
   assert.match(component, /server-recovery-card/);
+  assert.match(component, /isHostedBrowser/);
+  assert.match(component, /生产环境请配置服务端 OPENAI_API_KEY/);
+  assert.match(component, /需配置服务端密钥/);
+  assert.match(component, /deepseek-v4\(\?:/);
   assert.match(component, /<ErrorStage /);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
   assert.ok(generateProjectSource.indexOf("generationCheckpointStorageKey") < generateProjectSource.indexOf("if (!modelConfig.configured)"), "生成前必须先恢复检查点，再检查模型配置");
@@ -191,6 +197,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.doesNotMatch(generationStore, /staleBefore/);
   assert.match(route, /isJsonObject/);
   assert.match(generateRoute, /请求体必须是 JSON 对象/);
+  assert.match(generateRoute, /serverModelConfigured/);
 });
 
 test("returns explicit local mode without credentials", async () => {
