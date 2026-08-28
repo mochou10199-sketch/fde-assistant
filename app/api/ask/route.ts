@@ -43,7 +43,9 @@ export async function POST(request: Request) {
 
   let config;
   try {
-    config = resolveLlmConfig(body, { allowBrowserCredentials: isLocalRequest(request) });
+    const localRequest = isLocalRequest(request);
+    const hasBrowserCredential = typeof body.apiKey === "string" && body.apiKey.trim().length > 0;
+    config = resolveLlmConfig(body, { allowBrowserCredentials: localRequest || hasBrowserCredential, enforceProductionPolicy: isProductionRuntime() && !localRequest });
   } catch (error) {
     return jsonResponse({
       result,
@@ -54,13 +56,14 @@ export async function POST(request: Request) {
   }
 
   if (!config.apiKey && !config.canCallWithoutKey) {
+    const hostedRequest = isProductionRuntime() && !isLocalRequest(request);
     return jsonResponse({
       result,
       assistantText: result.summary,
-      mode: isProductionRuntime() && !isLocalRequest(request) ? "fallback" : "local",
+      mode: hostedRequest ? "fallback" : "local",
       model: config.model,
       provider: config.provider,
-      error: isProductionRuntime() && !isLocalRequest(request) ? "生产站点尚未配置服务端 OPENAI_API_KEY，未调用远程模型。" : "未配置 API Key，未调用远程模型。",
+      error: hostedRequest ? "生产站点尚未配置服务端 OPENAI_API_KEY，未调用远程模型；也可以在页面配置当前用户的 API Key。" : "未配置 API Key，未调用远程模型。",
     });
   }
 

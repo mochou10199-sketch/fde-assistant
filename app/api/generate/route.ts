@@ -2143,7 +2143,9 @@ export async function POST(request: Request) {
 
   let config;
   try {
-    config = resolveLlmConfig(body, { allowBrowserCredentials: isLocalRequest(request) });
+    const localRequest = isLocalRequest(request);
+    const hasBrowserCredential = typeof body.apiKey === "string" && body.apiKey.trim().length > 0;
+    config = resolveLlmConfig(body, { allowBrowserCredentials: localRequest || hasBrowserCredential, enforceProductionPolicy: isProductionRuntime() && !localRequest });
     config.signal = request.signal;
   } catch (error) {
     return jsonResponse({ mode: "fallback", error: getLlmErrorMessage(error) });
@@ -2151,7 +2153,7 @@ export async function POST(request: Request) {
 
   if (!config.apiKey && !config.canCallWithoutKey) {
     const hostedRuntime = isProductionRuntime() && !isLocalRequest(request);
-    return jsonResponse({ mode: hostedRuntime ? "fallback" : "local", model: config.model, provider: config.provider, error: hostedRuntime ? "生产站点尚未配置服务端 OPENAI_API_KEY，未调用模型，未生成项目报告。" : "未配置 API Key，未调用模型，未生成项目报告。" });
+    return jsonResponse({ mode: hostedRuntime ? "fallback" : "local", model: config.model, provider: config.provider, error: hostedRuntime ? "生产站点尚未配置服务端 OPENAI_API_KEY，未调用模型，未生成项目报告；也可以在页面配置当前用户的 API Key。" : "未配置 API Key，未调用模型，未生成项目报告。" });
   }
 
   if (body.generationId !== undefined && (typeof body.generationId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(body.generationId.trim()))) {

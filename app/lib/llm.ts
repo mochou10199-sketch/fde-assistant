@@ -105,18 +105,19 @@ function buildEndpoint(rawBaseUrl: string, provider: string): { endpoint: URL; p
   return { endpoint, protocol: "chat" };
 }
 
-export function resolveLlmConfig(input: LlmConfigInput = {}, options: { allowBrowserCredentials?: boolean } = {}): ResolvedLlmConfig {
-  const allowBrowserCredentials = options.allowBrowserCredentials ?? !isProductionRuntime();
-  if (isProductionRuntime() && !allowBrowserCredentials && stringValue(input.apiKey)) {
+export function resolveLlmConfig(input: LlmConfigInput = {}, options: { allowBrowserCredentials?: boolean; enforceProductionPolicy?: boolean } = {}): ResolvedLlmConfig {
+  const enforceProductionPolicy = options.enforceProductionPolicy ?? isProductionRuntime();
+  const allowBrowserCredentials = options.allowBrowserCredentials ?? !enforceProductionPolicy;
+  if (enforceProductionPolicy && !allowBrowserCredentials && stringValue(input.apiKey)) {
     throw new Error("生产环境不接受浏览器传入的 API Key，请改用服务端 OPENAI_API_KEY 配置。");
   }
   const model = stringValue(input.model) || stringValue(process.env.OPENAI_MODEL) || defaultModel;
   const provider = stringValue(input.provider) || inferProvider(model);
-  const apiKey = isProductionRuntime() && !allowBrowserCredentials ? stringValue(process.env.OPENAI_API_KEY) : stringValue(input.apiKey) || stringValue(process.env.OPENAI_API_KEY);
+  const apiKey = enforceProductionPolicy && !allowBrowserCredentials ? stringValue(process.env.OPENAI_API_KEY) : stringValue(input.apiKey) || stringValue(process.env.OPENAI_API_KEY);
   const rawBaseUrl = stringValue(input.baseUrl) || stringValue(process.env.OPENAI_BASE_URL) || (provider === "OpenAI" ? defaultOpenAiResponsesUrl : defaultOpenAiChatUrl);
   const { endpoint, protocol } = buildEndpoint(rawBaseUrl, provider);
 
-  if (isProductionRuntime() && !allowBrowserCredentials && !isAllowedLlmHost(endpoint.hostname)) {
+  if (enforceProductionPolicy && !isAllowedLlmHost(endpoint.hostname)) {
     throw new Error("生产环境模型接口不在允许列表中，请配置 FDE_ALLOWED_LLM_HOSTS 后再使用自定义服务。" );
   }
 

@@ -483,7 +483,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .model-test-local { color: #f2ca8d; }
 .model-test-fallback { color: #f1a3ad; }
 .model-secret-note { margin: 0; color: #7186a7; font-size: 9px; line-height: 1.45; }
-.model-production-note { margin: 0; color: #f1a3ad; font-size: 9px; line-height: 1.45; }
+.model-production-note { margin: 0; color: #a8c5f3; font-size: 9px; line-height: 1.45; }
 .model-field input:disabled { cursor: not-allowed; opacity: .72; }
 .model-form-actions { display: grid; grid-template-columns: 1fr 1fr auto; gap: 7px; }
 .model-save-button, .model-test-button, .model-clear-button { padding: 7px 8px; border-radius: 7px; font-size: 10px; font-weight: 800; }

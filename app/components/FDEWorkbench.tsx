@@ -401,10 +401,11 @@ export function FDEWorkbench() {
   const statusText = projectStatus === "idle" ? "未生成" : projectStatus === "generating" ? "生成中" : projectStatus === "draft" ? "有未确认修改" : projectStatus === "error" ? "生成失败" : "待你确认";
   const healthScore = project.readiness?.score ?? null;
   const isHostedEnvironment = runtimeSurface === "hosted";
-  const hostedCredentialMissing = isHostedEnvironment && !serverModelConfigured;
-  const activeModelLabel = hostedCredentialMissing ? "生产站点未配置服务端模型" : modelConfig.configured ? `${modelConfig.provider} · ${modelConfig.model}${modelTestStatus === "model" ? "" : " · 生成时自动验证连接"}` : "未配置大模型 · 无法生成报告";
-  const modelHeaderState = hostedCredentialMissing ? "待配置" : modelTestStatus === "testing" ? "检测中" : modelTestStatus === "model" ? "已连接" : modelTestStatus === "local" ? "未调用模型" : modelTestStatus === "fallback" ? "连接失败" : modelConfig.configured ? "待测试" : "未配置";
-  const modelTestLabel = hostedCredentialMissing ? "需配置服务端密钥" : modelTestStatus === "testing" ? "检测中…" : modelTestStatus === "model" ? "真实模型已连接" : modelTestStatus === "local" ? "未调用模型" : modelTestStatus === "fallback" ? "调用失败" : modelConfig.configured ? "待测试" : "未测试";
+  const hasAvailableModelCredential = Boolean(serverModelConfigured || modelConfig.apiKey || modelDraft.apiKey);
+  const hostedCredentialMissing = isHostedEnvironment && !hasAvailableModelCredential;
+  const activeModelLabel = hostedCredentialMissing ? "请输入个人模型密钥或使用服务端默认密钥" : modelConfig.configured ? `${modelConfig.provider} · ${modelConfig.model}${modelTestStatus === "model" ? "" : " · 生成时自动验证连接"}` : "未配置大模型 · 无法生成报告";
+  const modelHeaderState = hostedCredentialMissing ? "待输入密钥" : modelTestStatus === "testing" ? "检测中" : modelTestStatus === "model" ? "已连接" : modelTestStatus === "local" ? "未调用模型" : modelTestStatus === "fallback" ? "连接失败" : modelConfig.configured ? "待测试" : "未配置";
+  const modelTestLabel = hostedCredentialMissing ? "需输入模型密钥" : modelTestStatus === "testing" ? "检测中…" : modelTestStatus === "model" ? "真实模型已连接" : modelTestStatus === "local" ? "未调用模型" : modelTestStatus === "fallback" ? "调用失败" : modelConfig.configured ? "待测试" : "未测试";
   const generationModeLabel = generationMode === "model" ? `MODEL · ${modelConfig.model}` : generationMode === "blocked" ? "BLOCKED · 未生成" : "ERROR · 未生成";
 
   useEffect(() => () => {
@@ -417,11 +418,7 @@ export function FDEWorkbench() {
       const hosted = isHostedBrowser();
       setRuntimeSurface(hosted ? "hosted" : "local");
       if (!hosted) return;
-      const sessionStorage = getBrowserStorage("sessionStorage");
-      if (sessionStorage) removeStorageValue(sessionStorage, modelSecretStorageKey);
-      setModelConfig((current) => current.apiKey ? { ...current, apiKey: "" } : current);
-      setModelDraft((current) => current.apiKey ? { ...current, apiKey: "" } : current);
-      setModelMessage("当前为生产站点：浏览器不会读取或发送 API Key，请在站点服务端配置 OPENAI_API_KEY。");
+      setModelMessage("当前为生产站点：每位用户都可以配置自己的模型和 API Key，密钥仅保存在当前浏览器会话。");
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
@@ -438,11 +435,9 @@ export function FDEWorkbench() {
           model: prepared.model,
           provider: prepared.provider,
           baseUrl: prepared.baseUrl,
-          apiKey: isHostedBrowser() ? "" : window.sessionStorage.getItem(modelSecretStorageKey) ?? "",
+          apiKey: window.sessionStorage.getItem(modelSecretStorageKey) ?? "",
           configured: parsed.configured !== false,
         };
-        const sessionStorage = getBrowserStorage("sessionStorage");
-        if (sessionStorage && isHostedBrowser()) removeStorageValue(sessionStorage, modelSecretStorageKey);
         setModelConfig(restored);
         setModelDraft(restored);
         if (prepared.migrated) {
@@ -469,11 +464,7 @@ export function FDEWorkbench() {
           if (listPayload.runtime === "hosted" || listPayload.runtime === "local") setRuntimeSurface(listPayload.runtime);
           if (typeof listPayload.serverModelConfigured === "boolean") setServerModelConfigured(listPayload.serverModelConfigured);
           if (listPayload.runtime === "hosted") {
-            const sessionStorage = getBrowserStorage("sessionStorage");
-            if (sessionStorage) removeStorageValue(sessionStorage, modelSecretStorageKey);
-            setModelConfig((current) => current.apiKey ? { ...current, apiKey: "" } : current);
-            setModelDraft((current) => current.apiKey ? { ...current, apiKey: "" } : current);
-            setModelMessage(listPayload.serverModelConfigured ? "生产站点已切换为服务端密钥模式，浏览器不会发送 API Key。" : "生产站点尚未配置 OPENAI_API_KEY，请由站点管理员配置后再测试连接。");
+            setModelMessage(listPayload.serverModelConfigured ? "生产站点支持每位用户使用自己的 API Key，也可以使用站点服务端默认密钥。" : "生产站点支持每位用户配置自己的模型和 API Key；当前尚未配置服务端默认密钥。");
           }
         }
         if (!listResponse.ok || hasLocalRecovery) return;
@@ -661,9 +652,9 @@ export function FDEWorkbench() {
       setModelTestMessage("请先填写模型接口地址，再测试连接。");
       return;
     }
-    if (hostedCredentialMissing) {
+    if (isHostedEnvironment && !serverModelConfigured && !config.apiKey) {
       setModelTestStatus("fallback");
-      setModelTestMessage("生产站点尚未配置服务端 OPENAI_API_KEY，请配置后再测试连接。");
+      setModelTestMessage("请填写当前用户的 API Key，或由站点管理员配置 OPENAI_API_KEY 后再测试连接。");
       return;
     }
 
@@ -697,7 +688,7 @@ export function FDEWorkbench() {
       model,
       provider: prepared.provider,
       baseUrl: prepared.baseUrl,
-      apiKey: isHostedEnvironment ? "" : modelDraft.apiKey,
+      apiKey: modelDraft.apiKey,
       configured: true,
     };
 
@@ -708,7 +699,7 @@ export function FDEWorkbench() {
         baseUrl: nextConfig.baseUrl,
         configured: true,
       }));
-      if (!isHostedEnvironment && nextConfig.apiKey) {
+      if (nextConfig.apiKey) {
         window.sessionStorage.setItem(modelSecretStorageKey, nextConfig.apiKey);
       } else {
         window.sessionStorage.removeItem(modelSecretStorageKey);
@@ -721,7 +712,7 @@ export function FDEWorkbench() {
     setModelDraft(nextConfig);
     setModelTestStatus("idle");
     setModelTestMessage("");
-    setModelMessage(isHostedEnvironment ? `配置已保存：${nextConfig.provider} · ${nextConfig.model}。调用时使用站点服务端 OPENAI_API_KEY。` : `配置已保存：${nextConfig.provider} · ${nextConfig.model}`);
+    setModelMessage(isHostedEnvironment ? `配置已保存：${nextConfig.provider} · ${nextConfig.model}。每位用户可使用自己的 API Key。` : `配置已保存：${nextConfig.provider} · ${nextConfig.model}`);
     notify("大模型配置已保存，生成时会显示当前配置。");
   }
 
@@ -776,14 +767,14 @@ export function FDEWorkbench() {
       notify("请先配置大模型，再生成项目落地包。");
       return;
     }
-    if (hostedCredentialMissing) {
+    if (isHostedEnvironment && !serverModelConfigured && !modelConfig.apiKey) {
       setProjectStatus("error");
       setGenerationMode("blocked");
-      setGenerationMessage(`${hasCheckpoint ? `已保留前 ${startBatch} 个通过校验的批次。` : ""}生产站点尚未配置服务端 OPENAI_API_KEY，当前不会启动模型调用。`);
+      setGenerationMessage(`${hasCheckpoint ? `已保留前 ${startBatch} 个通过校验的批次。` : ""}当前没有可用模型密钥，请填写个人 API Key，或由管理员配置 OPENAI_API_KEY。`);
       setModelTestStatus("fallback");
-      setModelTestMessage("请由站点管理员配置 OPENAI_API_KEY 后，再测试连接或继续生成。");
+      setModelTestMessage("请填写当前用户的 API Key，或由站点管理员配置 OPENAI_API_KEY 后，再测试连接或继续生成。");
       setCanResumeGeneration(hasCheckpoint);
-      notify("请先配置站点服务端模型密钥。");
+      notify("请先配置当前用户的模型密钥。");
       return;
     }
     if (generationRequest.current) {
@@ -1128,11 +1119,11 @@ export function FDEWorkbench() {
             <button className="model-auto-button" type="button" onClick={autoConfigureModel}>✦ 自动识别配置</button>
             <label className="model-field"><span>服务商</span><input aria-label="服务商" value={modelDraft.provider} onChange={(event) => { setModelDraft((current) => ({ ...current, provider: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="自动识别或手动填写" /></label>
             <label className="model-field"><span>接口地址</span><input aria-label="接口地址" value={modelDraft.baseUrl} onChange={(event) => { setModelDraft((current) => ({ ...current, baseUrl: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="模型服务的 API 地址" autoComplete="off" /></label>
-            <label className="model-field"><span>API Key <em>{isHostedEnvironment ? "生产环境请配置服务端 OPENAI_API_KEY" : "远程接口需要，本地模型可省略"}</em></span><input aria-label="API Key" type="password" value={isHostedEnvironment ? "" : modelDraft.apiKey} onChange={(event) => { setModelDraft((current) => ({ ...current, apiKey: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder={isHostedEnvironment ? "生产环境不可从浏览器填写" : "sk-…"} autoComplete="new-password" disabled={isHostedEnvironment} /></label>
+            <label className="model-field"><span>API Key <em>{isHostedEnvironment ? "每位用户可单独配置，仅保存在当前浏览器会话" : "远程接口需要，本地模型可省略"}</em></span><input aria-label="API Key" type="password" value={modelDraft.apiKey} onChange={(event) => { setModelDraft((current) => ({ ...current, apiKey: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="输入当前用户的模型密钥" autoComplete="new-password" /></label>
             <div className="model-status-row"><span>最近调用状态</span><strong className={`model-status-value model-status-${modelTestStatus}`}>{modelTestLabel}</strong></div>
             {modelMessage ? <p className="model-auto-message" role="status">{modelMessage}</p> : null}
             {modelTestMessage ? <p className={`model-test-message model-test-${modelTestStatus}`} role="status">{modelTestMessage}</p> : null}
-            <p className={isHostedEnvironment ? "model-production-note" : "model-secret-note"}>{isHostedEnvironment ? "生产站点不会读取、保存或转发浏览器 API Key。请在站点环境变量中配置 OPENAI_API_KEY，配置生效后再测试连接。" : "API Key 仅保存在当前浏览器会话，不会写入项目报告或项目文件。"}</p>
+            <p className={isHostedEnvironment ? "model-production-note" : "model-secret-note"}>{isHostedEnvironment ? "每位用户都可以配置自己的 API Key；密钥仅保存在当前浏览器会话，随当前用户请求发送，不会写入站点配置、项目报告或项目文件。" : "API Key 仅保存在当前浏览器会话，不会写入项目报告或项目文件。"}</p>
             <div className="model-form-actions"><button className="model-test-button" type="button" onClick={testModelConnection} disabled={modelTestStatus === "testing"}>测试连接</button><button className="model-save-button" type="button" onClick={saveModelConfig}>保存配置</button><button className="model-clear-button" type="button" onClick={clearModelConfig}>清除</button></div>
           </div> : null}
         </section>

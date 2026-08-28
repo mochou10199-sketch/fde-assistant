@@ -125,6 +125,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(generateRoute, /不要压缩为一句空泛描述/);
   assert.match(llm, /process\.env\.OPENAI_API_KEY/);
   assert.match(llm, /hasServerLlmCredential/);
+  assert.match(llm, /enforceProductionPolicy/);
   assert.match(llm, /https:\/\/api\.openai\.com\/v1\/responses/);
   assert.match(llm, /anthropic-version/);
   assert.match(llm, /8_000/);
@@ -151,8 +152,9 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /重新审计修改/);
   assert.match(component, /server-recovery-card/);
   assert.match(component, /isHostedBrowser/);
-  assert.match(component, /生产环境请配置服务端 OPENAI_API_KEY/);
-  assert.match(component, /需配置服务端密钥/);
+  assert.match(component, /每位用户可单独配置/);
+  assert.match(component, /需输入模型密钥/);
+  assert.match(component, /当前用户的 API Key/);
   assert.match(component, /deepseek-v4\(\?:/);
   assert.match(component, /<ErrorStage /);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
