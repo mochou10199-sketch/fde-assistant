@@ -616,7 +616,7 @@ export function FDEWorkbench() {
       model: prepared.model,
       provider: prepared.provider,
       baseUrl: prepared.baseUrl,
-      apiKey: isHostedEnvironment ? "" : modelDraft.apiKey,
+      apiKey: modelDraft.apiKey,
     };
   }
 

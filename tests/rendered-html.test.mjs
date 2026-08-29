@@ -156,6 +156,8 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /需输入模型密钥/);
   assert.match(component, /当前用户的 API Key/);
   assert.doesNotMatch(component, /disabled=\{isHostedEnvironment\}/);
+  const effectiveModelConfigSource = component.slice(component.indexOf("function getEffectiveModelConfig"), component.indexOf("function describeModelConnection"));
+  assert.match(effectiveModelConfigSource, /apiKey: modelDraft\.apiKey/);
   assert.match(component, /deepseek-v4\(\?:/);
   assert.match(component, /<ErrorStage /);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
