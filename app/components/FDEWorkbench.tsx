@@ -403,7 +403,7 @@ export function FDEWorkbench() {
   const isHostedEnvironment = runtimeSurface === "hosted";
   const hasAvailableModelCredential = Boolean(serverModelConfigured || modelConfig.apiKey || modelDraft.apiKey);
   const hostedCredentialMissing = isHostedEnvironment && !hasAvailableModelCredential;
-  const activeModelLabel = hostedCredentialMissing ? "请输入个人模型密钥或使用服务端默认密钥" : modelConfig.configured ? `${modelConfig.provider} · ${modelConfig.model}${modelTestStatus === "model" ? "" : " · 生成时自动验证连接"}` : "未配置大模型 · 无法生成报告";
+  const activeModelLabel = hostedCredentialMissing ? "请在下方填写当前用户的 API Key" : modelConfig.configured ? `${modelConfig.provider} · ${modelConfig.model}${modelTestStatus === "model" ? "" : " · 生成时自动验证连接"}` : "未配置大模型 · 无法生成报告";
   const modelHeaderState = hostedCredentialMissing ? "待输入密钥" : modelTestStatus === "testing" ? "检测中" : modelTestStatus === "model" ? "已连接" : modelTestStatus === "local" ? "未调用模型" : modelTestStatus === "fallback" ? "连接失败" : modelConfig.configured ? "待测试" : "未配置";
   const modelTestLabel = hostedCredentialMissing ? "需输入模型密钥" : modelTestStatus === "testing" ? "检测中…" : modelTestStatus === "model" ? "真实模型已连接" : modelTestStatus === "local" ? "未调用模型" : modelTestStatus === "fallback" ? "调用失败" : modelConfig.configured ? "待测试" : "未测试";
   const generationModeLabel = generationMode === "model" ? `MODEL · ${modelConfig.model}` : generationMode === "blocked" ? "BLOCKED · 未生成" : "ERROR · 未生成";
@@ -654,7 +654,7 @@ export function FDEWorkbench() {
     }
     if (isHostedEnvironment && !serverModelConfigured && !config.apiKey) {
       setModelTestStatus("fallback");
-      setModelTestMessage("请填写当前用户的 API Key，或由站点管理员配置 OPENAI_API_KEY 后再测试连接。");
+      setModelTestMessage("请在下方填写当前用户的 API Key，保存配置后再测试连接。");
       return;
     }
 
@@ -770,9 +770,9 @@ export function FDEWorkbench() {
     if (isHostedEnvironment && !serverModelConfigured && !modelConfig.apiKey) {
       setProjectStatus("error");
       setGenerationMode("blocked");
-      setGenerationMessage(`${hasCheckpoint ? `已保留前 ${startBatch} 个通过校验的批次。` : ""}当前没有可用模型密钥，请填写个人 API Key，或由管理员配置 OPENAI_API_KEY。`);
+      setGenerationMessage(`${hasCheckpoint ? `已保留前 ${startBatch} 个通过校验的批次。` : ""}当前没有可用模型密钥，请在大模型配置中填写并保存当前用户的 API Key。`);
       setModelTestStatus("fallback");
-      setModelTestMessage("请填写当前用户的 API Key，或由站点管理员配置 OPENAI_API_KEY 后，再测试连接或继续生成。");
+      setModelTestMessage("请在大模型配置中填写并保存当前用户的 API Key，再测试连接或继续生成。");
       setCanResumeGeneration(hasCheckpoint);
       notify("请先配置当前用户的模型密钥。");
       return;

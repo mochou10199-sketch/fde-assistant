@@ -84,7 +84,7 @@ test("keeps AI access server-side and documents local configuration", async () =
 
   assert.match(route, /testOnly/);
   assert.match(route, /mode: "model"/);
-  assert.match(route, /生产站点尚未配置服务端 OPENAI_API_KEY/);
+  assert.match(route, /当前请求没有可用的 API Key/);
   assert.match(route, /合法 JSON 对象/);
   assert.match(generateRoute, /callLanguageModel/);
   assert.match(generateRoute, /normalizeProject/);
@@ -155,6 +155,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /每位用户可单独配置/);
   assert.match(component, /需输入模型密钥/);
   assert.match(component, /当前用户的 API Key/);
+  assert.doesNotMatch(component, /disabled=\{isHostedEnvironment\}/);
   assert.match(component, /deepseek-v4\(\?:/);
   assert.match(component, /<ErrorStage /);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));

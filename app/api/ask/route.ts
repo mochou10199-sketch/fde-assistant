@@ -63,7 +63,7 @@ export async function POST(request: Request) {
       mode: hostedRequest ? "fallback" : "local",
       model: config.model,
       provider: config.provider,
-      error: hostedRequest ? "生产站点尚未配置服务端 OPENAI_API_KEY，未调用远程模型；也可以在页面配置当前用户的 API Key。" : "未配置 API Key，未调用远程模型。",
+      error: hostedRequest ? "当前请求没有可用的 API Key，请在页面填写当前用户的 API Key。" : "未配置 API Key，未调用远程模型。",
     });
   }
 

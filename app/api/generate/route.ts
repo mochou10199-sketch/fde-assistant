@@ -2153,7 +2153,7 @@ export async function POST(request: Request) {
 
   if (!config.apiKey && !config.canCallWithoutKey) {
     const hostedRuntime = isProductionRuntime() && !isLocalRequest(request);
-    return jsonResponse({ mode: hostedRuntime ? "fallback" : "local", model: config.model, provider: config.provider, error: hostedRuntime ? "生产站点尚未配置服务端 OPENAI_API_KEY，未调用模型，未生成项目报告；也可以在页面配置当前用户的 API Key。" : "未配置 API Key，未调用模型，未生成项目报告。" });
+    return jsonResponse({ mode: hostedRuntime ? "fallback" : "local", model: config.model, provider: config.provider, error: hostedRuntime ? "当前请求没有可用的 API Key，请在页面填写当前用户的 API Key，未调用模型，未生成项目报告。" : "未配置 API Key，未调用模型，未生成项目报告。" });
   }
 
   if (body.generationId !== undefined && (typeof body.generationId !== "string" || !/^[A-Za-z0-9_-]{8,128}$/.test(body.generationId.trim()))) {
