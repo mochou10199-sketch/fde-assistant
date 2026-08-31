@@ -85,6 +85,7 @@ function detailedStringArray(value: unknown, minimumItems = 1, minimumLength = 1
 }
 
 const implementationMarkers = ["输入", "输出", "处理", "异常", "边界", "验证", "权限", "依赖", "数据"];
+const unsafeObjectKeys = new Set(["__proto__", "prototype", "constructor"]);
 
 const techMinimums = {
   stack: 3,
@@ -205,6 +206,7 @@ function validationPathParts(path: string) {
 function readValidationPath(value: unknown, path: string) {
   let current: unknown = value;
   for (const part of validationPathParts(path)) {
+    if (unsafeObjectKeys.has(part)) return { found: false, value: undefined };
     if (Array.isArray(current) && /^\d+$/.test(part)) current = current[Number(part)];
     else if (isRecord(current)) current = current[part];
     else return { found: false, value: undefined };
@@ -215,6 +217,7 @@ function readValidationPath(value: unknown, path: string) {
 function writeValidationPath(target: unknown, path: string, value: unknown) {
   const parts = validationPathParts(path);
   if (parts.length === 0) return false;
+  if (parts.some((part) => unsafeObjectKeys.has(part))) return false;
   let current = target;
   for (const part of parts.slice(0, -1)) {
     if (Array.isArray(current) && /^\d+$/.test(part)) current = current[Number(part)];
@@ -617,6 +620,7 @@ function mergeProductChanges(base: Record<string, unknown>, repair: unknown) {
   if (!isRecord(repair) || !isRecord(repair.changes)) return repair;
   const merged = { ...base };
   Object.entries(repair.changes).forEach(([field, value]) => {
+    if (unsafeObjectKeys.has(field)) return;
     const existing = merged[field];
     if (isRecord(existing) && isRecord(value) && ["brief", "decomposition", "tech"].includes(field)) {
       merged[field] = { ...existing, ...value };
@@ -1382,6 +1386,7 @@ function mergeRevisionValue(existing: unknown, incoming: unknown): unknown {
   if (isRecord(existing) && isRecord(incoming)) {
     const merged: Record<string, unknown> = { ...existing };
     Object.entries(incoming).forEach(([key, value]) => {
+      if (unsafeObjectKeys.has(key)) return;
       merged[key] = key in existing ? mergeRevisionValue(existing[key], value) : value;
     });
     return merged;

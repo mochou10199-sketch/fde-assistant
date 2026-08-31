@@ -217,6 +217,9 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(generateRoute, /releaseGenerationBatch/);
   assert.match(generateRoute, /当前批次已释放，请重试/);
   assert.match(generateRoute, /nextBatch < totalPipelineBatches\) return 7/);
+  assert.match(generateRoute, /unsafeObjectKeys/);
+  assert.match(generateRoute, /unsafeObjectKeys\.has\(field\)/);
+  assert.match(generateRoute, /unsafeObjectKeys\.has\(key\)/);
 });
 
 test("returns explicit local mode without credentials", async () => {
