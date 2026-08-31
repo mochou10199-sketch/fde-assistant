@@ -27,6 +27,8 @@ npm run dev
 
 然后访问 http://localhost:3000/。
 
+要验证本地生产构建，可执行 `npm run build && npm run start`。生产启动入口会先在本机回环地址启动 vinext，再通过受控代理对所有响应统一补充安全响应头，包括 vinext 内部图片优化和预渲染错误路径。
+
 macOS 用户也可以双击桌面文件夹里的 `启动.command`。
 
 ## 配置大模型
