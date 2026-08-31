@@ -182,6 +182,11 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /将使用服务端记录继续/);
   assert.match(component, /本机未能保存最新项目状态；当前页面结果仍可导出/);
   assert.match(component, /本机未能保存当前草稿；当前页面结果仍可继续编辑/);
+  assert.match(component, /generationCheckpointRef\.current/);
+  assert.match(component, /仅保留在当前页面内/);
+  assert.match(component, /generation-persistence-warning/);
+  assert.match(component, /生成检查点仍保留，请检查浏览器存储权限/);
+  assert.match(component, /setPersistenceWarning\(""\);\s+let checkpoint/);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
   assert.ok(generateProjectSource.indexOf("generationCheckpointStorageKey") < generateProjectSource.indexOf("if (!modelConfig.configured && !serverModelConfigured)"), "生成前必须先恢复检查点，再检查模型配置");
   const preflightGuardSource = generateProjectSource.slice(generateProjectSource.indexOf('if (modelTestStatus !== "model")'), generateProjectSource.indexOf("const requestController = new AbortController()"));

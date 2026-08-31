@@ -376,6 +376,7 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .project-status.status-draft { background: var(--amber-soft); color: var(--amber); }
 
 .generation-panel { margin-bottom: 22px; padding: 17px 19px; border: 1px solid var(--line); border-radius: 14px; background: rgba(255, 255, 255, .76); box-shadow: 0 10px 30px rgba(27, 50, 89, .04); }
+.generation-persistence-warning { margin: 8px 0 0; color: var(--rose); font-size: 11px; line-height: 1.5; }
 .generation-generating { border-color: #c6d9fb; background: #f7faff; }
 .generation-ready, .generation-draft { border-color: #c8e7d9; background: #f8fdfa; }
 .generation-error { border-color: #f0c8ce; background: #fff9fa; }

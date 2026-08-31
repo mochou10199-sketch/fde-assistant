@@ -416,6 +416,7 @@ export function FDEWorkbench() {
   const [modelTestMessage, setModelTestMessage] = useState("");
   const [generationMode, setGenerationMode] = useState<GenerationMode>("blocked");
   const [canResumeGeneration, setCanResumeGeneration] = useState(false);
+  const [persistenceWarning, setPersistenceWarning] = useState("");
   const [generationIssues, setGenerationIssues] = useState<GenerationIssue[]>([]);
   const [serverRecoveryJobs, setServerRecoveryJobs] = useState<ServerGenerationSummary[]>([]);
   const [serverRecoveryLoading, setServerRecoveryLoading] = useState(false);
@@ -425,6 +426,7 @@ export function FDEWorkbench() {
   const generationTimers = useRef<number[]>([]);
   const generationRequest = useRef<AbortController | null>(null);
   const generationIdRef = useRef<string | null>(null);
+  const generationCheckpointRef = useRef<SavedGeneration | null>(null);
   const toastTimer = useRef<number | null>(null);
 
   const activeStageIndex = stages.findIndex((stage) => stage.id === activeStage);
@@ -535,6 +537,8 @@ export function FDEWorkbench() {
         const restored = saved ?? draft;
         if (!restored) return;
         generationIdRef.current = restored.generationId ?? null;
+        generationCheckpointRef.current = null;
+        setPersistenceWarning("");
         setIdea(restored.idea);
         setProject(restored.project);
         setProjectStatus(saved && !saved.draft && saved.project.readiness?.status === "ready" ? "ready" : "draft");
@@ -560,7 +564,9 @@ export function FDEWorkbench() {
         if (!saved || !saved.idea || !saved.model || !Number.isInteger(saved.nextBatch) || saved.nextBatch <= 0 || saved.nextBatch > pipelineBatches.length || !saved.checkpoint || typeof saved.checkpoint !== "object") return;
         const batchIndex = resumeBatchIndex(saved);
         if (batchIndex <= 0 || batchIndex >= pipelineBatches.length) return;
-        saveGenerationCheckpoint(saved);
+        const checkpointSaved = saveGenerationCheckpoint(saved);
+        generationCheckpointRef.current = saved;
+        setPersistenceWarning(checkpointSaved ? "" : "本机检查点无法写入浏览器存储；当前页面仍可继续，完成后请立即导出，刷新后将无法从本机恢复。");
         setIdea(saved.idea);
         setProject(emptyProject(saved.idea));
         setGenerationStep(pipelineBatches[batchIndex]?.phaseIndex ?? 0);
@@ -579,13 +585,23 @@ export function FDEWorkbench() {
   useEffect(() => {
     if (!isProjectReady || !project.provenance || !project.readiness) return;
     const saved = saveProjectSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined, projectStatus === "draft");
-    if (!saved) setGenerationMessage("本机未能保存最新项目状态；当前页面结果仍可导出，请检查浏览器存储权限。生成检查点（如有）不会因此被清除。");
+    if (saved) {
+      if (generationCheckpointRef.current) {
+        clearGenerationCheckpoint();
+        generationCheckpointRef.current = null;
+      }
+      setPersistenceWarning("");
+    } else {
+      setPersistenceWarning(generationCheckpointRef.current
+        ? "本机未能保存最新项目状态；当前页面结果仍可导出。生成检查点仍保留，请检查浏览器存储权限。"
+        : "本机未能保存最新项目状态；当前页面结果仍可导出，请检查浏览器存储权限。生成检查点（如有）不会因此被清除。");
+    }
   }, [confirmedStages, idea, isProjectReady, project, projectStatus]);
 
   useEffect(() => {
     if (projectStatus !== "draft" || !project.provenance || project.readiness) return;
     const saved = saveDraftSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined);
-    if (!saved) setGenerationMessage("本机未能保存当前草稿；当前页面结果仍可继续编辑，请检查浏览器存储权限后再刷新。");
+    setPersistenceWarning(saved ? "" : "本机未能保存当前草稿；当前页面结果仍可继续编辑，请检查浏览器存储权限后再刷新。");
   }, [confirmedStages, idea, project, projectStatus]);
 
   useEffect(() => () => {
@@ -624,6 +640,8 @@ export function FDEWorkbench() {
       if (detail.status === "succeeded" && isRestorableProject(detail.project)) {
         clearSavedDraft();
         const savedProject = saveProjectSnapshot(detail.idea, detail.project, [], detail.generationId, false);
+        generationCheckpointRef.current = null;
+        setPersistenceWarning(savedProject ? "" : "服务端项目已恢复，但浏览器无法保存本机副本；请先导出结果或检查浏览器存储权限。");
         setIdea(detail.idea);
         setProject(detail.project);
         setProjectStatus("ready");
@@ -650,6 +668,10 @@ export function FDEWorkbench() {
         return;
       }
       const checkpointSaved = saveGenerationCheckpoint(saved);
+      generationCheckpointRef.current = saved;
+      setPersistenceWarning(checkpointSaved
+        ? ""
+        : "浏览器无法保存本机检查点，但服务端仍保留该任务；继续生成时会直接使用服务端记录，请勿更换项目想法。");
       setIdea(saved.idea);
       setProject(emptyProject(saved.idea));
       setGenerationStep(pipelineBatches[batchIndex]?.phaseIndex ?? 0);
@@ -815,20 +837,30 @@ export function FDEWorkbench() {
       notify("请至少输入 6 个字，描述你想为谁解决什么问题。");
       return;
     }
+    setPersistenceWarning("");
     let checkpoint: Record<string, unknown> = {};
     let startBatch = 0;
     let generationId = canResumeGeneration && generationIdRef.current ? generationIdRef.current : createGenerationId();
     let serverCheckpointPersisted = false;
+    let browserCheckpointPersisted = false;
     try {
       const saved = readSavedGeneration();
       if (saved && saved.idea === rawIdea && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") {
         checkpoint = saved.checkpoint;
         startBatch = resumeBatchIndex(saved);
         generationId = saved.generationId && /^[A-Za-z0-9_-]{8,128}$/.test(saved.generationId) ? saved.generationId : generationId;
+        generationCheckpointRef.current = saved;
+        browserCheckpointPersisted = true;
+      } else if (canResumeGeneration && generationCheckpointRef.current?.idea === rawIdea) {
+        checkpoint = generationCheckpointRef.current.checkpoint;
+        startBatch = resumeBatchIndex(generationCheckpointRef.current);
+        generationId = generationCheckpointRef.current.generationId && /^[A-Za-z0-9_-]{8,128}$/.test(generationCheckpointRef.current.generationId) ? generationCheckpointRef.current.generationId : generationId;
       } else {
+        generationCheckpointRef.current = null;
         clearGenerationCheckpoint();
       }
     } catch {
+      generationCheckpointRef.current = null;
       clearGenerationCheckpoint();
     }
 
@@ -999,14 +1031,29 @@ export function FDEWorkbench() {
           checkpoint = data.checkpoint;
           const completed = typeof data.completedStageCount === "number" ? data.completedStageCount : batch.phaseIndex + 1;
           setCompletedStageCount(completed);
-          const checkpointSaved = saveGenerationCheckpoint({ idea: rawIdea, model: modelConfig.model, generationId, nextBatch: batchIndex + 1, checkpoint } satisfies SavedGeneration);
+          const savedCheckpoint = { idea: rawIdea, model: modelConfig.model, generationId, nextBatch: batchIndex + 1, checkpoint } satisfies SavedGeneration;
+          const checkpointSaved = saveGenerationCheckpoint(savedCheckpoint);
+          generationCheckpointRef.current = savedCheckpoint;
+          browserCheckpointPersisted = checkpointSaved;
+          setPersistenceWarning(checkpointSaved
+            ? ""
+            : serverCheckpointPersisted
+              ? "本机无法保存检查点，但服务端已保留；当前页面可继续生成，完成后请导出结果。"
+              : "本机和服务端都未能保存检查点；当前页面仍可继续，但请勿刷新，完成后请立即导出结果。");
           if (data.mode === "model" && data.project) {
             const savedProject = saveProjectSnapshot(rawIdea, data.project, [], generationId, false);
             if (savedProject) {
               clearSavedDraft();
               clearGenerationCheckpoint();
+              generationCheckpointRef.current = null;
+              setPersistenceWarning("");
             } else if (checkpointSaved) {
               clearSavedDraft();
+              setPersistenceWarning("本机项目副本保存失败，但完整检查点已保留；请先导出结果或清理浏览器存储空间。");
+            } else if (serverCheckpointPersisted) {
+              setPersistenceWarning("本机项目副本保存失败，但服务端检查点已保留；请先导出结果或清理浏览器存储空间。");
+            } else {
+              setPersistenceWarning("本机项目和检查点都无法持久化；当前页面结果仍可导出，请勿刷新。");
             }
             setGenerationIssues([]);
             setProject(data.project);
@@ -1030,12 +1077,13 @@ export function FDEWorkbench() {
           continue;
         }
 
-        const message = [data.error ?? "当前批次生成失败。", `已保留前 ${batchIndex} 个通过校验的批次，再次点击可从这里继续。`].join(" ");
+        const resumable = batchIndex > 0 && generationCheckpointRef.current?.idea === rawIdea;
+        const message = [data.error ?? "当前批次生成失败。", resumable ? browserCheckpointPersisted || serverCheckpointPersisted ? `已保留前 ${batchIndex} 个通过校验的批次，再次点击可从这里继续。` : `前 ${batchIndex} 个批次仅保留在当前页面内，请勿刷新，修复配置后立即继续。` : "当前没有可恢复的检查点，请重新开始。"].join(" ");
         setProjectStatus("error");
         setGenerationMode(data.mode === "local" ? "blocked" : "error");
         setGenerationIssues(data.issues ?? []);
         setGenerationMessage(message);
-        setCanResumeGeneration(batchIndex > 0);
+        setCanResumeGeneration(resumable);
         if (data.mode === "local") {
           setModelTestStatus("local");
           setModelTestMessage(data.error ?? "未检测到可调用的真实模型。");
@@ -1056,10 +1104,11 @@ export function FDEWorkbench() {
     } catch (error) {
       if (requestController.signal.aborted) return;
       const message = error instanceof Error ? error.message : "无法连接 FDE 服务端。";
+      const resumable = generationCheckpointRef.current?.idea === rawIdea && Object.keys(generationCheckpointRef.current.checkpoint).length > 0;
       setProjectStatus("error");
       setGenerationMode("error");
-      setGenerationMessage(`${message} 已保存最后一个通过校验的检查点，再次点击可继续。`);
-      setCanResumeGeneration(startBatch > 0 || Object.keys(checkpoint).length > 0);
+      setGenerationMessage(`${message} ${resumable ? browserCheckpointPersisted || serverCheckpointPersisted ? "已保留最后一个通过校验的检查点，再次点击可继续。" : "最后一个检查点仅保留在当前页面内，请勿刷新并先修复浏览器存储。" : "当前没有可恢复的检查点，请重新开始。"}`);
+      setCanResumeGeneration(resumable);
       setModelTestStatus("fallback");
       setModelTestMessage(message);
     } finally {
@@ -1076,6 +1125,8 @@ export function FDEWorkbench() {
     clearSavedProject();
     clearSavedDraft();
     generationIdRef.current = null;
+    generationCheckpointRef.current = null;
+    setPersistenceWarning("");
     requestServerGenerationDeletion(previousGenerationId);
     setProject(emptyProject(idea));
     setProjectStatus("idle");
@@ -1106,6 +1157,8 @@ export function FDEWorkbench() {
     clearSavedProject();
     clearSavedDraft();
     generationIdRef.current = null;
+    generationCheckpointRef.current = null;
+    setPersistenceWarning("");
     requestServerGenerationDeletion(previousGenerationId);
     setIdea("");
     setProject(emptyProject());
@@ -1270,14 +1323,14 @@ export function FDEWorkbench() {
             <div className="idea-copy">
               <h3>从你的想法开始</h3>
               <p>先不用考虑技术怎么实现，只要告诉我你想为谁解决什么问题。</p>
-              <textarea id="idea-input" className="idea-input" value={idea} maxLength={1000} onChange={(event) => { setIdea(event.target.value); setCanResumeGeneration(false); }} placeholder="例如：我想做一个帮助小团队管理客户跟进的工具……" aria-label="输入你的软件想法" />
+              <textarea id="idea-input" className="idea-input" value={idea} maxLength={1000} onChange={(event) => { setIdea(event.target.value); setCanResumeGeneration(false); generationCheckpointRef.current = null; setPersistenceWarning(""); }} placeholder="例如：我想做一个帮助小团队管理客户跟进的工具……" aria-label="输入你的软件想法" />
               <div className="idea-footer"><span className="idea-meta">{idea.length} / 1000 字 · {projectStatus === "generating" ? "正在分批生成并保存检查点" : isProjectReady ? generationModeLabel : activeModelLabel}</span><button className="generate-button" type="button" onClick={generateProject} disabled={projectStatus === "generating"}>{projectStatus === "generating" ? "正在生成当前批次…" : canResumeGeneration ? "从检查点继续生成  ↗" : "生成项目落地包  ↗"}</button></div>
             </div>
             <p className="input-note">请只输入真实业务背景和目标。系统不内置项目样例，也不会在模型不可用时生成演示数据。</p>
           </section>
 
           <section className={`generation-panel generation-${projectStatus}`} aria-label="生成状态" aria-live="polite">
-            <div className="generation-head"><div><span className="eyebrow">WORKFLOW STATUS</span><strong>{projectStatus === "generating" ? "正在生成可执行项目包" : projectStatus === "idle" ? "等待你的输入" : projectStatus === "error" ? "未生成项目包" : "项目包已就绪"}</strong><p>{generationMessage}</p></div><div className="generation-meta"><span className={`generation-mode generation-mode-${generationMode}`}>{generationModeLabel}</span><span className="generation-count">{completedStageCount} / {stages.length} 阶段</span></div></div>
+            <div className="generation-head"><div><span className="eyebrow">WORKFLOW STATUS</span><strong>{projectStatus === "generating" ? "正在生成可执行项目包" : projectStatus === "idle" ? "等待你的输入" : projectStatus === "error" ? "未生成项目包" : "项目包已就绪"}</strong><p>{generationMessage}</p>{persistenceWarning ? <p className="generation-persistence-warning" role="alert">{persistenceWarning}</p> : null}</div><div className="generation-meta"><span className={`generation-mode generation-mode-${generationMode}`}>{generationModeLabel}</span><span className="generation-count">{completedStageCount} / {stages.length} 阶段</span></div></div>
             <div className="generation-track"><span style={{ width: `${(completedStageCount / stages.length) * 100}%` }} /></div>
             <div className="generation-phases">{generationPhases.map((phase, index) => { const phaseState = projectStatus === "generating" ? index < generationStep ? "is-done" : index === generationStep ? "is-current" : "" : isProjectReady ? "is-done" : ""; return <div className={`generation-phase ${phaseState}`} key={phase.label}><span>{phaseState === "is-done" ? "✓" : String(index + 1).padStart(2, "0")}</span>{phase.label}</div>; })}</div>
           </section>
