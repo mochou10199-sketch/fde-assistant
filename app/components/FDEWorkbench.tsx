@@ -79,8 +79,10 @@ function readStorageValue(storage: Storage, key: string) {
 function removeStorageValue(storage: Storage, key: string) {
   try {
     storage.removeItem(key);
+    return true;
   } catch {
     // Storage can be unavailable in a restricted browser context.
+    return false;
   }
 }
 
@@ -163,14 +165,17 @@ function readSavedGeneration() {
 
 function saveGenerationCheckpoint(saved: SavedGeneration) {
   const serialized = JSON.stringify(saved);
+  let savedSuccessfully = false;
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
     if (!storage) continue;
     try {
       storage.setItem(generationCheckpointStorageKey, serialized);
+      savedSuccessfully = true;
     } catch {
       // Keep trying the other storage; React state still keeps the active request alive.
     }
   }
+  return savedSuccessfully;
 }
 
 function clearGenerationCheckpoint() {
@@ -750,6 +755,7 @@ export function FDEWorkbench() {
       configured: true,
     };
 
+    let persisted = false;
     try {
       window.localStorage.setItem(modelConfigStorageKey, JSON.stringify({
         model: nextConfig.model,
@@ -762,8 +768,10 @@ export function FDEWorkbench() {
       } else {
         window.sessionStorage.removeItem(modelSecretStorageKey);
       }
+      persisted = true;
     } catch {
-      setModelMessage("浏览器存储不可用，本次配置只保存在当前页面。");
+      // The configuration still applies to the active page, but the next
+      // refresh may not be able to restore it.
     }
 
     const effectiveConfig = isHostedEnvironment && serverModelConfigured && !nextConfig.apiKey && serverModelDefaults ? serverModelDefaults : nextConfig;
@@ -771,22 +779,27 @@ export function FDEWorkbench() {
     setModelDraft(nextConfig);
     setModelTestStatus("idle");
     setModelTestMessage("");
-    setModelMessage(isHostedEnvironment ? `配置已保存：${nextConfig.provider} · ${nextConfig.model}。每位用户可使用自己的 API Key。` : `配置已保存：${nextConfig.provider} · ${nextConfig.model}`);
-    notify("大模型配置已保存，生成时会显示当前配置。");
+    setModelMessage(persisted
+      ? isHostedEnvironment ? `配置已保存：${nextConfig.provider} · ${nextConfig.model}。每位用户可使用自己的 API Key。` : `配置已保存：${nextConfig.provider} · ${nextConfig.model}`
+      : "配置已应用到当前页面，但浏览器存储不可用；刷新后可能需要重新填写 API Key。");
+    notify(persisted ? "大模型配置已保存，生成时会显示当前配置。" : "配置已应用，但未能持久化；请勿刷新页面并尽快测试连接。");
   }
 
   function clearModelConfig() {
     const localStorage = getBrowserStorage("localStorage");
     const sessionStorage = getBrowserStorage("sessionStorage");
-    if (localStorage) removeStorageValue(localStorage, modelConfigStorageKey);
-    if (sessionStorage) removeStorageValue(sessionStorage, modelSecretStorageKey);
+    const localCleared = !localStorage || removeStorageValue(localStorage, modelConfigStorageKey);
+    const secretCleared = !sessionStorage || removeStorageValue(sessionStorage, modelSecretStorageKey);
     const fallbackConfig = isHostedEnvironment && serverModelConfigured && serverModelDefaults ? serverModelDefaults : emptyModelConfig;
     setModelConfig(fallbackConfig);
     setModelDraft(fallbackConfig);
     setModelTestStatus("idle");
     setModelTestMessage("");
-    setModelMessage("已清除模型配置；未配置真实模型时不会生成项目报告。");
-    notify("大模型配置已清除。");
+    const cleared = localCleared && secretCleared;
+    setModelMessage(cleared
+      ? "已清除模型配置；未配置真实模型时不会生成项目报告。"
+      : "当前页面配置已清除，但浏览器未能删除全部持久化配置；请检查浏览器存储权限。");
+    notify(cleared ? "大模型配置已清除。" : "当前页面配置已清除，但持久化配置删除失败。");
   }
 
   async function generateProject() {
@@ -979,20 +992,32 @@ export function FDEWorkbench() {
           checkpoint = data.checkpoint;
           const completed = typeof data.completedStageCount === "number" ? data.completedStageCount : batch.phaseIndex + 1;
           setCompletedStageCount(completed);
-          saveGenerationCheckpoint({ idea: rawIdea, model: modelConfig.model, generationId, nextBatch: batchIndex + 1, checkpoint } satisfies SavedGeneration);
+          const checkpointSaved = saveGenerationCheckpoint({ idea: rawIdea, model: modelConfig.model, generationId, nextBatch: batchIndex + 1, checkpoint } satisfies SavedGeneration);
           if (data.mode === "model" && data.project) {
-            saveProjectSnapshot(rawIdea, data.project, [], generationId, false);
-            clearSavedDraft();
-            clearGenerationCheckpoint();
+            const savedProject = saveProjectSnapshot(rawIdea, data.project, [], generationId, false);
+            if (savedProject) {
+              clearSavedDraft();
+              clearGenerationCheckpoint();
+            } else if (checkpointSaved) {
+              clearSavedDraft();
+            }
             setGenerationIssues([]);
             setProject(data.project);
             setProjectStatus("ready");
             setGenerationStep(generationPhases.length);
             setCompletedStageCount(generationPhases.length);
-            setGenerationMessage(`项目落地包已由 ${modelConfig.model} 分批生成并通过开发准入审计，等待你确认第一阶段。`);
+            setGenerationMessage(savedProject
+              ? `项目落地包已由 ${modelConfig.model} 分批生成并通过开发准入审计，等待你确认第一阶段。`
+              : checkpointSaved
+                ? `项目落地包已由 ${modelConfig.model} 分批生成并通过开发准入审计，但浏览器存储空间不足；完整检查点已保留，请先导出或清理空间。`
+                : `项目落地包已由 ${modelConfig.model} 分批生成并通过开发准入审计，但浏览器无法保存项目或检查点；请立即导出结果并清理浏览器存储空间。`);
             setModelTestStatus("model");
             setModelTestMessage(`最近生成调用成功：${data.provider ?? modelConfig.provider} · ${data.model ?? modelConfig.model}`);
-            notify(`${data.project.title} 已生成，可以开始确认。`);
+            notify(savedProject
+              ? `${data.project.title} 已生成，可以开始确认。`
+              : checkpointSaved
+                ? `${data.project.title} 已生成，但本机保存失败；检查点已保留。`
+                : `${data.project.title} 已生成，但本机无法保存；请立即导出结果。`);
             return;
           }
           continue;

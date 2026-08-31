@@ -169,6 +169,15 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(effectiveModelConfigSource, /apiKey: modelDraft\.apiKey/);
   assert.match(component, /deepseek-v4\(\?:/);
   assert.match(component, /<ErrorStage /);
+  assert.match(component, /const savedProject = saveProjectSnapshot/);
+  assert.match(component, /const checkpointSaved = saveGenerationCheckpoint/);
+  assert.match(component, /else if \(checkpointSaved\)/);
+  assert.match(component, /if \(savedProject\) \{\s*clearSavedDraft\(\);\s*clearGenerationCheckpoint\(\);/);
+  assert.match(component, /本机保存失败；检查点已保留/);
+  assert.match(component, /本机无法保存；请立即导出结果/);
+  assert.match(component, /let persisted = false/);
+  assert.match(component, /未能持久化；请勿刷新页面并尽快测试连接/);
+  assert.match(component, /持久化配置删除失败/);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
   assert.ok(generateProjectSource.indexOf("generationCheckpointStorageKey") < generateProjectSource.indexOf("if (!modelConfig.configured && !serverModelConfigured)"), "生成前必须先恢复检查点，再检查模型配置");
   const preflightGuardSource = generateProjectSource.slice(generateProjectSource.indexOf('if (modelTestStatus !== "model")'), generateProjectSource.indexOf("const requestController = new AbortController()"));
