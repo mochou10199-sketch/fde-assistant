@@ -71,7 +71,7 @@ test("server-renders the FDE assistant workbench", async () => {
 });
 
 test("keeps AI access server-side and documents local configuration", async () => {
-  const [route, generateRoute, llm, component, markdown, readiness, config, packageJson, generationStore] = await Promise.all([
+  const [route, generateRoute, llm, component, markdown, readiness, config, packageJson, generationStore, projectValidation] = await Promise.all([
     readFile(new URL("../app/api/ask/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/api/generate/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/lib/llm.ts", import.meta.url), "utf8"),
@@ -81,6 +81,7 @@ test("keeps AI access server-side and documents local configuration", async () =
     readFile(new URL("../.env.example", import.meta.url), "utf8"),
     readFile(new URL("../package.json", import.meta.url), "utf8"),
     readFile(new URL("../app/lib/generation-store.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/lib/project-validation.ts", import.meta.url), "utf8"),
   ]);
 
   assert.match(route, /testOnly/);
@@ -226,6 +227,13 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(generateRoute, /unsafeObjectKeys/);
   assert.match(generateRoute, /unsafeObjectKeys\.has\(field\)/);
   assert.match(generateRoute, /unsafeObjectKeys\.has\(key\)/);
+  assert.match(component, /from "\.\.\/lib\/project-validation"/);
+  assert.match(projectValidation, /function isUser/);
+  assert.match(projectValidation, /function isArchitectureItem/);
+  assert.match(projectValidation, /function isReadinessCheck/);
+  assert.match(projectValidation, /function isEngineering/);
+  assert.match(projectValidation, /auditProject\(value as Project\)/);
+  assert.match(projectValidation, /value\.checks\.every\(isReadinessCheck\)/);
 });
 
 test("returns explicit local mode without credentials", async () => {

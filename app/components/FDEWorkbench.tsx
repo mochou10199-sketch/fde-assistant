@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createMarkdownDocuments, createMarkdownZip } from "../lib/markdown-export";
 import { probeModelConnection, type ModelConnectionResult } from "../lib/model-connection";
 import type { Project } from "../lib/project-types";
+import { isRestorableProject } from "../lib/project-validation";
 import { auditProject } from "../lib/readiness";
 
 type StageId = "decompose" | "brief" | "users" | "flow" | "mvp" | "prototype" | "tech" | "docs";
@@ -182,34 +183,6 @@ function clearGenerationCheckpoint() {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function isRestorableProject(value: unknown, requireReadiness = true): value is Project {
-  if (!isRecord(value) || typeof value.title !== "string" || typeof value.idea !== "string" || typeof value.oneLiner !== "string") return false;
-  const decomposition = value.decomposition;
-  const brief = value.brief;
-  const tech = value.tech;
-  const engineering = value.engineering;
-  const readiness = value.readiness;
-  if (!isRecord(decomposition) || !isRecord(brief) || !isRecord(tech) || !isRecord(engineering)) return false;
-  if (readiness !== undefined && !isRecord(readiness)) return false;
-  if (requireReadiness && !isRecord(readiness)) return false;
-  if (!["users", "flow", "features", "prototype", "docs"].every((field) => Array.isArray(value[field]))) return false;
-  if (!["facts", "actors", "scenarios", "inputs", "outputs", "assumptions", "constraints", "openQuestions", "acceptanceCriteria", "outOfScope"].every((field) => Array.isArray(decomposition[field]))) return false;
-  if (!["stack", "architecture", "risks", "assumptions", "verificationPlan", "operationalNotes"].every((field) => Array.isArray(tech[field]))) return false;
-  if (!["documents", "directory", "architectureDecisions", "frontend", "backend", "apiContracts", "dataEntities", "stateModels", "nonFunctionalRequirements", "aiPlan", "security", "tasks", "traceability"].every((field) => Array.isArray(engineering[field]))) return false;
-  const testing = engineering.testing;
-  const deployment = engineering.deployment;
-  if (!isRecord(testing) || !["levels", "entryCriteria", "exitCriteria", "cases", "evaluation"].every((field) => Array.isArray(testing[field]))) return false;
-  if (!isRecord(deployment) || !["environments", "configuration", "pipeline", "observability", "rollback", "backupAndRecovery", "incidentResponse"].every((field) => Array.isArray(deployment[field]))) return false;
-  if (readiness === undefined) return true;
-  if (typeof readiness.score !== "number" || readiness.score < 0 || readiness.score > 100 || typeof readiness.status !== "string" || !["ready", "needs_revision", "blocked"].includes(readiness.status) || !Array.isArray(readiness.stages) || !Array.isArray(readiness.issues)) return false;
-  try {
-    const audited = auditProject(value as Project);
-    return audited.score === readiness.score && audited.status === readiness.status;
-  } catch {
-    return false;
-  }
 }
 
 function readSavedProject() {
