@@ -1203,7 +1203,10 @@ export function FDEWorkbench() {
     clearGenerationTimers();
     generationRequest.current?.abort();
     generationRequest.current = null;
-    const storageCleared = clearGenerationCheckpoint() && clearSavedProject() && clearSavedDraft();
+    const checkpointCleared = clearGenerationCheckpoint();
+    const projectCleared = clearSavedProject();
+    const draftCleared = clearSavedDraft();
+    const storageCleared = checkpointCleared && projectCleared && draftCleared;
     generationIdRef.current = null;
     generationCheckpointRef.current = null;
     setPersistenceWarning(storageCleared ? "" : "浏览器无法完全清除上一次生成结果；当前页面已重置，但刷新后可能恢复旧数据，请检查浏览器存储权限。");
@@ -1233,7 +1236,10 @@ export function FDEWorkbench() {
     clearGenerationTimers();
     generationRequest.current?.abort();
     generationRequest.current = null;
-    const storageCleared = clearGenerationCheckpoint() && clearSavedProject() && clearSavedDraft();
+    const checkpointCleared = clearGenerationCheckpoint();
+    const projectCleared = clearSavedProject();
+    const draftCleared = clearSavedDraft();
+    const storageCleared = checkpointCleared && projectCleared && draftCleared;
     generationIdRef.current = null;
     generationCheckpointRef.current = null;
     setPersistenceWarning(storageCleared ? "" : "浏览器无法完全清除旧数据；当前页面已创建空白项目，但刷新后可能恢复旧数据，请检查浏览器存储权限。");
@@ -1281,7 +1287,9 @@ export function FDEWorkbench() {
     setProject((current) => { const next = { ...current, brief: { ...current.brief, [field]: value } }; delete next.readiness; return next; });
     setProjectStatus("draft");
     setConfirmedStages([]);
-    if (!clearSavedProject() || !clearSavedDraft()) setPersistenceWarning("旧项目副本未能完全清除；本次编辑仍在当前页面和草稿中，但刷新后可能恢复旧版本，请检查浏览器存储权限。");
+    const projectCleared = clearSavedProject();
+    const draftCleared = clearSavedDraft();
+    if (!projectCleared || !draftCleared) setPersistenceWarning("旧项目副本未能完全清除；本次编辑仍在当前页面和草稿中，但刷新后可能恢复旧版本，请检查浏览器存储权限。");
   }
 
   function reAuditDraft() {
@@ -1319,7 +1327,10 @@ export function FDEWorkbench() {
       document.body.appendChild(link);
       link.click();
       link.remove();
-      URL.revokeObjectURL(url);
+      // Give the browser time to start the download before releasing the
+      // object URL. Immediate revocation can cancel downloads in Safari and
+      // in embedded browser surfaces.
+      window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
       notify(`Markdown 工程文档包已导出，共 ${files.length} 个文件。`);
     } catch {
       notify("Markdown 工程文档包生成失败，请稍后重试。");
@@ -1337,6 +1348,43 @@ export function FDEWorkbench() {
       notify("项目摘要已复制。");
     } catch {
       notify("当前浏览器不允许访问剪贴板，请手动复制页面内容。");
+    }
+  }
+
+  function handleIdeaChange(nextIdea: string) {
+    if (projectStatus === "generating") return;
+    setIdea(nextIdea);
+
+    // The idea is the identity of the generated package. Never leave a
+    // previously generated or failed package attached to a new idea, or the
+    // user could review/export a package for different input.
+    if (isProjectReady || projectStatus === "error") {
+      const previousGenerationId = generationIdRef.current;
+      const checkpointCleared = clearGenerationCheckpoint();
+      const projectCleared = clearSavedProject();
+      const draftCleared = clearSavedDraft();
+      const storageCleared = checkpointCleared && projectCleared && draftCleared;
+      if (previousGenerationId) requestServerGenerationDeletion(previousGenerationId);
+      generationIdRef.current = null;
+      generationCheckpointRef.current = null;
+      setCanResumeGeneration(false);
+      setPersistenceWarning(storageCleared ? "" : "旧项目或检查点未能完全清除；当前页面已切换到新想法，请检查浏览器存储权限。");
+      setProject(emptyProject(nextIdea));
+      setProjectStatus("idle");
+      setGenerationMode("blocked");
+      setGenerationIssues([]);
+      setConfirmedStages([]);
+      setActiveStage("decompose");
+      setActivePrototype("overview");
+      setEditingBrief(false);
+      setGenerationMessage("项目想法已修改，旧项目已清空，请重新生成。");
+    } else {
+      const checkpointCleared = clearGenerationCheckpoint();
+      const projectCleared = clearSavedProject();
+      const draftCleared = clearSavedDraft();
+      setCanResumeGeneration(false);
+      generationCheckpointRef.current = null;
+      setPersistenceWarning(checkpointCleared && projectCleared && draftCleared ? "" : "旧项目或检查点未能完全清除；当前页面会按新想法生成，请检查浏览器存储权限。");
     }
   }
 
@@ -1401,7 +1449,7 @@ export function FDEWorkbench() {
             <div className="idea-copy">
               <h3>从你的想法开始</h3>
               <p>先不用考虑技术怎么实现，只要告诉我你想为谁解决什么问题。</p>
-              <textarea id="idea-input" className="idea-input" value={idea} maxLength={1000} onChange={(event) => { setIdea(event.target.value); setCanResumeGeneration(false); generationCheckpointRef.current = null; setPersistenceWarning(""); }} placeholder="例如：我想做一个帮助小团队管理客户跟进的工具……" aria-label="输入你的软件想法" />
+              <textarea id="idea-input" className="idea-input" value={idea} maxLength={1000} disabled={projectStatus === "generating"} onChange={(event) => handleIdeaChange(event.target.value)} placeholder="例如：我想做一个帮助小团队管理客户跟进的工具……" aria-label="输入你的软件想法" />
               <div className="idea-footer"><span className="idea-meta">{idea.length} / 1000 字 · {projectStatus === "generating" ? "正在分批生成并保存检查点" : isProjectReady ? generationModeLabel : activeModelLabel}</span><button className="generate-button" type="button" onClick={generateProject} disabled={projectStatus === "generating"}>{projectStatus === "generating" ? "正在生成当前批次…" : canResumeGeneration ? "从检查点继续生成  ↗" : "生成项目落地包  ↗"}</button></div>
             </div>
             <p className="input-note">请只输入真实业务背景和目标。系统不内置项目样例，也不会在模型不可用时生成演示数据。</p>

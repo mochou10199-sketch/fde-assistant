@@ -10,5 +10,5 @@ test("ChatGPT identity headers are bounded before they enter server-rendered use
   assert.match(source, /safeHeader\(requestHeaders\.get\(USER_ID_HEADER\)/);
   assert.match(source, /safeHeader\(requestHeaders\.get\(USER_EMAIL_HEADER\)/);
   assert.match(source, /safeHeader\(safeDecodeURIComponent\(encodedFullName\)/);
-  assert.match(source, /\[\\r\\n\]/);
+  assert.match(source, /hasControlCharacter/);
 });

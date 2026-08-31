@@ -149,6 +149,10 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /模型连接正常；当前批次因/);
   assert.match(component, /data\.failureKind === "connection_error"/);
   assert.match(component, /function resetForNewGeneration/);
+  assert.match(component, /function handleIdeaChange/);
+  assert.match(component, /disabled=\{projectStatus === "generating"\}/);
+  assert.match(component, /window\.setTimeout\(\(\) => URL\.revokeObjectURL\(url\), 1_000\)/);
+  assert.match(component, /const checkpointCleared = clearGenerationCheckpoint\(\)/);
   assert.match(component, /重新输入重新生成/);
   assert.match(component, /清除上一次生成结果和检查点/);
   assert.match(component, /error-stage-actions/);

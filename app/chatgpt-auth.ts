@@ -93,6 +93,13 @@ function safeDecodeURIComponent(value: string): string | null {
 }
 
 function safeHeader(value: string | null, maxLength: number): string | null {
-  if (!value || value.length > maxLength || /[\r\n]/.test(value)) return null;
+  if (!value || value.length > maxLength || hasControlCharacter(value)) return null;
   return value.trim() || null;
+}
+
+function hasControlCharacter(value: string) {
+  return Array.from(value).some((character) => {
+    const code = character.charCodeAt(0);
+    return code <= 0x1f || code === 0x7f;
+  });
 }

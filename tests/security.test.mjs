@@ -155,3 +155,18 @@ test("model response size errors are preserved when stream cancellation fails", 
     globalThis.fetch = previousFetch;
   }
 });
+
+test("does not classify HTTPS loopback or control-character identity headers as local identity", async () => {
+  const { getRequestIdentity, getRequestOwnerId, isLocalRequest } = await loadRequestSecurityModule();
+  const secureLoopback = new Request("https://localhost/api/ask");
+  assert.equal(isLocalRequest(secureLoopback), false);
+  assert.equal(getRequestOwnerId(secureLoopback), "");
+
+  const malformedIdentity = new Request("https://public.example/api/ask", {
+    headers: {
+      "oai-authenticated-user-id": "user-\t-1",
+      "oai-authenticated-user-email": "user@example.com",
+    },
+  });
+  assert.equal(getRequestIdentity(malformedIdentity), null);
+});

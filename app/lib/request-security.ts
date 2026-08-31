@@ -29,8 +29,15 @@ export function isAuthenticationRequired(request?: Request) {
 export function getRequestIdentity(request: Request) {
   const userId = request.headers.get("oai-authenticated-user-id")?.trim() ?? "";
   const email = request.headers.get("oai-authenticated-user-email")?.trim() ?? "";
-  if (!userId || !email || userId.length > 256 || email.length > 320 || /[\r\n]/.test(`${userId}${email}`)) return null;
+  if (!userId || !email || userId.length > 256 || email.length > 320 || hasControlCharacter(`${userId}${email}`)) return null;
   return { userId, email };
+}
+
+function hasControlCharacter(value: string) {
+  return Array.from(value).some((character) => {
+    const code = character.charCodeAt(0);
+    return code <= 0x1f || code === 0x7f;
+  });
 }
 
 export function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -42,7 +49,9 @@ export function getRequestOwnerId(request: Request) {
 }
 
 export function isLocalRequest(request: Request) {
-  const hostname = new URL(request.url).hostname;
+  const url = new URL(request.url);
+  if (url.protocol !== "http:") return false;
+  const hostname = url.hostname;
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
 }
 
