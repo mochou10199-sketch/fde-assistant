@@ -207,6 +207,8 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(readiness, /DOCS-IMPLEMENTATION-DETAIL/);
   assert.match(readiness, /DOCS-UNIQUE-CONTENT/);
   assert.match(generationStore, /active_started_at < datetime\('now', '-5 minutes'\)/);
+  assert.match(generationStore, /expireStaleRunningJobs/);
+  assert.match(generationStore, /updated_at < datetime\('now', '-\$\{staleRunningJobMinutes\} minutes'\)/);
   assert.doesNotMatch(generationStore, /staleBefore/);
   assert.match(route, /isJsonObject/);
   assert.match(generateRoute, /请求体必须是 JSON 对象/);
@@ -314,6 +316,19 @@ test("requires authenticated identity on non-local requests by default", async (
   }
 });
 
+test("does not allow a hosted request to disable owner authentication", async () => {
+  const previousAuth = process.env.FDE_AUTH_REQUIRED;
+  process.env.FDE_AUTH_REQUIRED = "false";
+  try {
+    const response = await callApi("/api/ask", { question: "测试" }, { "content-type": "application/json" }, "https://public.example");
+    assert.equal(response.status, 401);
+    assert.match((await response.json()).error, /身份认证/);
+  } finally {
+    if (previousAuth === undefined) delete process.env.FDE_AUTH_REQUIRED;
+    else process.env.FDE_AUTH_REQUIRED = previousAuth;
+  }
+});
+
 test("D1 migrations enforce one running job per owner and release leases safely", async () => {
   const db = new DatabaseSync(":memory:");
   const migrationFiles = [
@@ -345,4 +360,13 @@ test("D1 migrations enforce one running job per owner and release leases safely"
   });
   const retry = db.prepare("UPDATE generation_jobs SET active_batch = 0, active_token = 'token-b', active_started_at = CURRENT_TIMESTAMP, status = 'running' WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))").run();
   assert.equal(retry.changes, 1);
+
+  db.prepare("INSERT INTO generation_jobs (generation_id, owner_id, idea, model, next_batch, checkpoint_json, status, updated_at) VALUES (?, ?, ?, ?, 0, '{}', 'running', datetime('now', '-11 minutes'))").run("job-stale", "owner-2", "idea", "model");
+  const expired = db.prepare("UPDATE generation_jobs SET status = 'failed', error_text = 'expired', active_batch = NULL, active_token = NULL, active_started_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE status = 'running' AND updated_at < datetime('now', '-10 minutes')").run();
+  assert.equal(expired.changes, 1);
+  assert.deepEqual({ ...db.prepare("SELECT status, active_batch, active_token FROM generation_jobs WHERE generation_id = 'job-stale'").get() }, {
+    status: "failed",
+    active_batch: null,
+    active_token: null,
+  });
 });

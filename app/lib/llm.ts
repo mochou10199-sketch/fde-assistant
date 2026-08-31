@@ -43,8 +43,21 @@ export function hasServerLlmCredential() {
 export function getServerLlmSummary() {
   const model = stringValue(process.env.OPENAI_MODEL) || defaultModel;
   const provider = inferProvider(model);
-  const baseUrl = stringValue(process.env.OPENAI_BASE_URL) || (provider === "OpenAI" ? defaultOpenAiResponsesUrl : defaultOpenAiChatUrl);
+  const configuredBaseUrl = stringValue(process.env.OPENAI_BASE_URL) || (provider === "OpenAI" ? defaultOpenAiResponsesUrl : defaultOpenAiChatUrl);
+  const baseUrl = publicLlmBaseUrl(configuredBaseUrl);
   return { model, provider, baseUrl };
+}
+
+function publicLlmBaseUrl(rawBaseUrl: string) {
+  try {
+    const endpoint = new URL(rawBaseUrl);
+    if (!/^https?:$/.test(endpoint.protocol)) return "";
+    // The server summary is sent to the browser. Never expose userinfo,
+    // query parameters or fragments that could contain a provider token.
+    return `${endpoint.origin}${endpoint.pathname}`;
+  } catch {
+    return "";
+  }
 }
 
 function inferProvider(model: string) {

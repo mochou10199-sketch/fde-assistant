@@ -50,6 +50,7 @@ type GenerationJobRow = {
 let schemaReady: Promise<boolean> | null = null;
 const maxPersistedJsonBytes = 8 * 1024 * 1024;
 const maxGenerationErrorLength = 2_000;
+const staleRunningJobMinutes = 10;
 
 function serializedBytes(value: unknown) {
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
@@ -120,6 +121,25 @@ async function ensureSchema(db: D1Database) {
   return schemaReady;
 }
 
+async function expireStaleRunningJobs(db: D1Database) {
+  // A request can disappear after claiming a batch (tab close, network loss or
+  // an isolate restart). The per-owner partial unique index would otherwise
+  // keep that abandoned job in `running` forever and block a new generation.
+  // Every model batch has a much shorter request timeout, so ten minutes is a
+  // conservative liveness bound rather than a normal execution path.
+  await db.prepare(`
+    UPDATE generation_jobs
+    SET status = 'failed',
+        error_text = '生成任务租约已过期，最后一个检查点已保留；请从该任务继续或重新开始。',
+        active_batch = NULL,
+        active_token = NULL,
+        active_started_at = NULL,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE status = 'running'
+      AND updated_at < datetime('now', '-${staleRunningJobMinutes} minutes')
+  `).run();
+}
+
 function parseJob(row: GenerationJobRow | null): GenerationJob | null {
   if (!row || !row.generation_id || !row.owner_id || !row.idea || !row.model) return null;
   try {
@@ -154,6 +174,7 @@ export async function readGenerationJob(generationId: string, ownerId: string): 
   const db = await getD1();
   if (!db || !generationId || !ownerId || !(await ensureSchema(db))) return { status: "unavailable" };
   try {
+    await expireStaleRunningJobs(db);
     const row = await db.prepare("SELECT generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at, created_at, updated_at FROM generation_jobs WHERE generation_id = ? AND owner_id = ? LIMIT 1")
       .bind(generationId, ownerId)
       .first<GenerationJobRow>();
@@ -172,6 +193,7 @@ export async function findActiveGenerationJob(ownerId: string, excludeGeneration
   const db = await getD1();
   if (!db || !ownerId || !(await ensureSchema(db))) return { status: "unavailable" as const, job: null };
   try {
+    await expireStaleRunningJobs(db);
     const row = await db.prepare("SELECT generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at, created_at, updated_at FROM generation_jobs WHERE owner_id = ? AND status = 'running' AND generation_id <> ? AND updated_at > datetime('now', '-10 minutes') ORDER BY updated_at DESC LIMIT 1")
       .bind(ownerId, excludeGenerationId)
       .first<GenerationJobRow>();
@@ -196,6 +218,7 @@ export async function listGenerationJobs(ownerId: string, limit = 20) {
   const db = await getD1();
   if (!db || !ownerId || !(await ensureSchema(db))) return null;
   try {
+    await expireStaleRunningJobs(db);
     await db.prepare("DELETE FROM generation_jobs WHERE updated_at < datetime('now', '-30 days')").run();
     const rows = await db.prepare("SELECT generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at, created_at, updated_at FROM generation_jobs WHERE owner_id = ? ORDER BY updated_at DESC LIMIT ?")
       .bind(ownerId, Math.max(1, Math.min(50, Math.trunc(limit))))
@@ -222,6 +245,7 @@ export async function claimGenerationBatch(input: {
 
   try {
     await db.prepare("DELETE FROM generation_jobs WHERE updated_at < datetime('now', '-30 days')").run();
+    await expireStaleRunningJobs(db);
     const inserted = await db.prepare(`
       INSERT INTO generation_jobs (generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at)
       VALUES (?, ?, ?, ?, ?, ?, NULL, 'running', NULL, ?, ?, CURRENT_TIMESTAMP)

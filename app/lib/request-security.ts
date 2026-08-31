@@ -16,8 +16,11 @@ export function isProductionRuntime() {
   return process.env.NODE_ENV !== "development" && process.env.NODE_ENV !== "test";
 }
 
-export function isAuthenticationRequired() {
+export function isAuthenticationRequired(request?: Request) {
   const configured = process.env.FDE_AUTH_REQUIRED?.trim().toLowerCase();
+  // Hosted generation is owner-scoped in D1. Never allow a public request to
+  // disable authentication and then fall through without a stable owner.
+  if (request && isHostedProductionRequest(request)) return true;
   if (configured === "false") return false;
   if (configured === "true") return true;
   return isProductionRuntime();
@@ -66,9 +69,7 @@ export function crossOriginFailure(request: Request) {
 
 export function authenticationFailure(request: Request) {
   const localDevelopmentRequest = isLocalRequest(request) && process.env.FDE_AUTH_REQUIRED?.trim().toLowerCase() !== "true";
-  const hostedRequest = isHostedProductionRequest(request);
-  const configured = process.env.FDE_AUTH_REQUIRED?.trim().toLowerCase();
-  const authRequired = configured === "false" ? false : configured === "true" ? true : hostedRequest || isProductionRuntime();
+  const authRequired = isAuthenticationRequired(request);
   if (!authRequired || localDevelopmentRequest || getRequestIdentity(request)) return null;
   return jsonResponse(
     { mode: "blocked", error: "请先通过 ChatGPT 身份认证后再使用项目生成服务。" },

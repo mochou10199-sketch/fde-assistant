@@ -112,6 +112,28 @@ function getBrowserStorage(kind: "localStorage" | "sessionStorage") {
   }
 }
 
+function isStoredJsonWithinLimit(raw: string) {
+  try {
+    return raw.length <= savedProjectMaxBytes && new TextEncoder().encode(raw).byteLength <= savedProjectMaxBytes;
+  } catch {
+    return false;
+  }
+}
+
+function isValidGenerationId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(value);
+}
+
+function normalizeConfirmedStages(value: unknown) {
+  const selected = new Set(Array.isArray(value) ? value : []);
+  return stages.filter((stage) => selected.has(stage.id)).map((stage) => stage.id);
+}
+
+function isStoredTimestampRecent(timestamp: number) {
+  const age = Date.now() - timestamp;
+  return Number.isFinite(age) && age >= 0 && age <= savedProjectMaxAgeMs;
+}
+
 function readSavedGeneration() {
   const sources: Array<[Storage, string]> = [];
   const localStorage = getBrowserStorage("localStorage");
@@ -123,11 +145,16 @@ function readSavedGeneration() {
   for (const [storage, key] of sources) {
     const raw = readStorageValue(storage, key);
     if (!raw) continue;
+    if (!isStoredJsonWithinLimit(raw)) {
+      if (storage) removeStorageValue(storage, key);
+      continue;
+    }
     try {
       const saved = JSON.parse(raw) as SavedGeneration;
-      if (saved && saved.idea && saved.model && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") return saved;
+      if (saved && typeof saved.idea === "string" && saved.idea.trim() && typeof saved.model === "string" && saved.model.trim() && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && isRecord(saved.checkpoint) && (saved.generationId === undefined || isValidGenerationId(saved.generationId))) return saved;
     } catch {
       // Try the next storage location without replacing a valid checkpoint.
+      if (storage) removeStorageValue(storage, key);
     }
   }
   return null;
@@ -189,25 +216,29 @@ function readSavedProject() {
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
     const raw = storage ? readStorageValue(storage, savedProjectStorageKey) : null;
     if (!raw) continue;
+    if (!isStoredJsonWithinLimit(raw)) {
+      if (storage) removeStorageValue(storage, savedProjectStorageKey);
+      continue;
+    }
     try {
       const saved = JSON.parse(raw) as Partial<SavedProject>;
       const savedAt = typeof saved.savedAt === "string" ? Date.parse(saved.savedAt) : Number.NaN;
-      if (saved.version !== 1 || !saved.idea || !isRestorableProject(saved.project) || !Number.isFinite(savedAt)) continue;
-      if (Date.now() - savedAt > savedProjectMaxAgeMs) {
+      if (saved.version !== 1 || typeof saved.idea !== "string" || !saved.idea.trim() || !isRestorableProject(saved.project) || !isStoredTimestampRecent(savedAt)) {
         if (storage) removeStorageValue(storage, savedProjectStorageKey);
         continue;
       }
-      const confirmedStages = Array.isArray(saved.confirmedStages) ? saved.confirmedStages.filter((stage): stage is StageId => stages.some((item) => item.id === stage)) : [];
-      return { version: 1 as const, idea: saved.idea, project: saved.project, confirmedStages, savedAt: new Date(savedAt).toISOString(), generationId: typeof saved.generationId === "string" ? saved.generationId : undefined, draft: saved.draft === true };
+      const confirmedStages = normalizeConfirmedStages(saved.confirmedStages);
+      return { version: 1 as const, idea: saved.idea, project: saved.project, confirmedStages, savedAt: new Date(savedAt).toISOString(), generationId: isValidGenerationId(saved.generationId) ? saved.generationId : undefined, draft: saved.draft === true };
     } catch {
       // Try the session fallback before deciding that no project can be restored.
+      if (storage) removeStorageValue(storage, savedProjectStorageKey);
     }
   }
   return null;
 }
 
 function saveProjectSnapshot(idea: string, project: Project, confirmedStages: readonly StageId[], generationId?: string, draft = false) {
-  const saved: SavedProject = { version: 1, idea, project, confirmedStages: [...confirmedStages], savedAt: new Date().toISOString(), generationId, draft };
+  const saved: SavedProject = { version: 1, idea, project, confirmedStages: normalizeConfirmedStages(confirmedStages), savedAt: new Date().toISOString(), generationId: isValidGenerationId(generationId) ? generationId : undefined, draft };
   const serialized = JSON.stringify(saved);
   if (new TextEncoder().encode(serialized).byteLength > savedProjectMaxBytes) return false;
   let savedSuccessfully = false;
@@ -234,25 +265,29 @@ function readSavedDraft() {
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
     const raw = storage ? readStorageValue(storage, savedDraftStorageKey) : null;
     if (!raw) continue;
+    if (!isStoredJsonWithinLimit(raw)) {
+      if (storage) removeStorageValue(storage, savedDraftStorageKey);
+      continue;
+    }
     try {
       const saved = JSON.parse(raw) as Partial<SavedDraft>;
       const savedAt = typeof saved.savedAt === "string" ? Date.parse(saved.savedAt) : Number.NaN;
-      if (saved.version !== 1 || !saved.idea || !isRestorableProject(saved.project, false) || !Number.isFinite(savedAt)) continue;
-      if (Date.now() - savedAt > savedProjectMaxAgeMs) {
+      if (saved.version !== 1 || typeof saved.idea !== "string" || !saved.idea.trim() || !isRestorableProject(saved.project, false) || !isStoredTimestampRecent(savedAt)) {
         if (storage) removeStorageValue(storage, savedDraftStorageKey);
         continue;
       }
-      const confirmedStages = Array.isArray(saved.confirmedStages) ? saved.confirmedStages.filter((stage): stage is StageId => stages.some((item) => item.id === stage)) : [];
-      return { version: 1 as const, idea: saved.idea, project: saved.project, confirmedStages, savedAt: new Date(savedAt).toISOString(), generationId: typeof saved.generationId === "string" ? saved.generationId : undefined };
+      const confirmedStages = normalizeConfirmedStages(saved.confirmedStages);
+      return { version: 1 as const, idea: saved.idea, project: saved.project, confirmedStages, savedAt: new Date(savedAt).toISOString(), generationId: isValidGenerationId(saved.generationId) ? saved.generationId : undefined };
     } catch {
       // Try the session fallback before deciding that no draft can be restored.
+      if (storage) removeStorageValue(storage, savedDraftStorageKey);
     }
   }
   return null;
 }
 
 function saveDraftSnapshot(idea: string, project: Project, confirmedStages: readonly StageId[], generationId?: string) {
-  const saved: SavedDraft = { version: 1, idea, project, confirmedStages: [...confirmedStages], savedAt: new Date().toISOString(), generationId };
+  const saved: SavedDraft = { version: 1, idea, project, confirmedStages: normalizeConfirmedStages(confirmedStages), savedAt: new Date().toISOString(), generationId: isValidGenerationId(generationId) ? generationId : undefined };
   const serialized = JSON.stringify(saved);
   if (new TextEncoder().encode(serialized).byteLength > savedProjectMaxBytes) return false;
   let savedSuccessfully = false;
@@ -419,7 +454,7 @@ export function FDEWorkbench() {
   const nextUnconfirmedStageIndex = stages.findIndex((stage) => !confirmedStages.includes(stage.id));
   const firstUnconfirmedStageIndex = nextUnconfirmedStageIndex === -1 ? stages.length : nextUnconfirmedStageIndex;
   const canConfirmActiveStage = isProjectReady && project.readiness?.status === "ready" && activeStageIndex === firstUnconfirmedStageIndex;
-  const canExport = isProjectReady && project.readiness?.status === "ready" && confirmedStages.length === stages.length;
+  const canExport = isProjectReady && project.readiness?.status === "ready" && stages.every((stage) => confirmedStages.includes(stage.id));
   const selectedPrototype = useMemo(() => project.prototype.find((screen) => screen.id === activePrototype) ?? project.prototype[0] ?? { id: "", label: "", title: "", description: "", cta: "", route: "", layout: [], components: [], states: [], interactions: [], dataBindings: [], accessibility: [] }, [activePrototype, project.prototype]);
   const statusText = projectStatus === "idle" ? "未生成" : projectStatus === "generating" ? "生成中" : projectStatus === "draft" ? "有未确认修改" : projectStatus === "error" ? "生成失败" : "待你确认";
   const healthScore = project.readiness?.score ?? null;
@@ -1198,11 +1233,11 @@ export function FDEWorkbench() {
             <span className="model-settings-caret" aria-hidden="true">{isModelPanelOpen ? "−" : "+"}</span>
           </button>
           {isModelPanelOpen ? <div className="model-settings-body">
-            <label className="model-field"><span>模型名称</span><input aria-label="模型名称" value={modelDraft.model} onChange={(event) => { setModelDraft((current) => ({ ...current, model: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="如：deepseek-v4-flash" autoComplete="off" /></label>
+            <label className="model-field"><span>模型名称</span><input aria-label="模型名称" value={modelDraft.model} maxLength={200} onChange={(event) => { setModelDraft((current) => ({ ...current, model: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="如：deepseek-v4-flash" autoComplete="off" /></label>
             <button className="model-auto-button" type="button" onClick={autoConfigureModel}>✦ 自动识别配置</button>
-            <label className="model-field"><span>服务商</span><input aria-label="服务商" value={modelDraft.provider} onChange={(event) => { setModelDraft((current) => ({ ...current, provider: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="自动识别或手动填写" /></label>
-            <label className="model-field"><span>接口地址</span><input aria-label="接口地址" value={modelDraft.baseUrl} onChange={(event) => { setModelDraft((current) => ({ ...current, baseUrl: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="模型服务的 API 地址" autoComplete="off" /></label>
-            <label className="model-field"><span>API Key <em>{isHostedEnvironment ? "每位用户可单独配置，仅保存在当前浏览器会话" : "远程接口需要，本地模型可省略"}</em></span><input aria-label="API Key" type="password" value={modelDraft.apiKey} onChange={(event) => { setModelDraft((current) => ({ ...current, apiKey: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="输入当前用户的模型密钥" autoComplete="new-password" /></label>
+            <label className="model-field"><span>服务商</span><input aria-label="服务商" value={modelDraft.provider} maxLength={120} onChange={(event) => { setModelDraft((current) => ({ ...current, provider: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="自动识别或手动填写" /></label>
+            <label className="model-field"><span>接口地址</span><input aria-label="接口地址" value={modelDraft.baseUrl} maxLength={2048} onChange={(event) => { setModelDraft((current) => ({ ...current, baseUrl: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="模型服务的 API 地址" autoComplete="off" /></label>
+            <label className="model-field"><span>API Key <em>{isHostedEnvironment ? "每位用户可单独配置，仅保存在当前浏览器会话" : "远程接口需要，本地模型可省略"}</em></span><input aria-label="API Key" type="password" value={modelDraft.apiKey} maxLength={4096} onChange={(event) => { setModelDraft((current) => ({ ...current, apiKey: event.target.value })); setModelTestStatus("idle"); setModelTestMessage(""); }} placeholder="输入当前用户的模型密钥" autoComplete="new-password" /></label>
             <div className="model-status-row"><span>最近调用状态</span><strong className={`model-status-value model-status-${modelTestStatus}`}>{modelTestLabel}</strong></div>
             {modelMessage ? <p className="model-auto-message" role="status">{modelMessage}</p> : null}
             {modelTestMessage ? <p className={`model-test-message model-test-${modelTestStatus}`} role="status">{modelTestMessage}</p> : null}

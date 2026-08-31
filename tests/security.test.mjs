@@ -61,6 +61,39 @@ test("production server credentials cannot be redirected by browser model fields
   }
 });
 
+test("server model summaries never expose URL credentials or query tokens", async () => {
+  const previous = {
+    runtime: process.env.FDE_RUNTIME,
+    key: process.env.OPENAI_API_KEY,
+    model: process.env.OPENAI_MODEL,
+    baseUrl: process.env.OPENAI_BASE_URL,
+  };
+  process.env.FDE_RUNTIME = "production";
+  process.env.OPENAI_API_KEY = "server-secret";
+  process.env.OPENAI_MODEL = "server-model";
+  process.env.OPENAI_BASE_URL = "https://provider.example/v1/chat/completions?api_key=query-secret";
+  try {
+    const { getServerLlmSummary } = await loadLlmModule();
+    const summary = getServerLlmSummary();
+    assert.equal(summary.baseUrl, "https://provider.example/v1/chat/completions");
+    assert.doesNotMatch(summary.baseUrl, /query-secret/);
+
+    process.env.OPENAI_BASE_URL = "https://user:password@provider.example/v1/chat/completions";
+    const userInfoSummary = getServerLlmSummary();
+    assert.equal(userInfoSummary.baseUrl, "https://provider.example/v1/chat/completions");
+    assert.doesNotMatch(userInfoSummary.baseUrl, /user|password/);
+  } finally {
+    if (previous.runtime === undefined) delete process.env.FDE_RUNTIME;
+    else process.env.FDE_RUNTIME = previous.runtime;
+    if (previous.key === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous.key;
+    if (previous.model === undefined) delete process.env.OPENAI_MODEL;
+    else process.env.OPENAI_MODEL = previous.model;
+    if (previous.baseUrl === undefined) delete process.env.OPENAI_BASE_URL;
+    else process.env.OPENAI_BASE_URL = previous.baseUrl;
+  }
+});
+
 test("request body limits stop consuming a stream as soon as the byte budget is crossed", async () => {
   const { readJsonBody } = await loadRequestSecurityModule();
   const maxBytes = 16;
