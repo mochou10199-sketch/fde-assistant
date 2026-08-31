@@ -276,7 +276,7 @@ async function readResponseText(response: Response, maxBytes: number) {
       if (chunk.done) break;
       totalBytes += chunk.value.byteLength;
       if (totalBytes > maxBytes) {
-        await reader.cancel("response_too_large");
+        await reader.cancel("response_too_large").catch(() => undefined);
         throw new Error(`模型接口响应过大，不能超过 ${Math.ceil(maxBytes / 1024 / 1024)} MB。`);
       }
       text += decoder.decode(chunk.value, { stream: true });

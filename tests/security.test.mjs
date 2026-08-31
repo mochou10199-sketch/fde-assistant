@@ -125,3 +125,33 @@ test("request body limits stop consuming a stream as soon as the byte budget is 
   assert.equal(parsed.response.status, 413);
   assert.equal(deliveredAfterLimit, false);
 });
+
+test("model response size errors are preserved when stream cancellation fails", async () => {
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1));
+    },
+    cancel() {
+      return Promise.reject(new Error("cancel failed"));
+    },
+  }), { status: 200 });
+  try {
+    const { callLanguageModel } = await loadLlmModule();
+    await assert.rejects(
+      callLanguageModel({
+        model: "test-model",
+        provider: "OpenAI",
+        baseUrl: "https://api.openai.com/v1/responses",
+        apiKey: "test-key",
+        endpoint: "https://api.openai.com/v1/responses",
+        protocol: "responses",
+        canCallWithoutKey: false,
+        credentialSource: "browser",
+      }, "test prompt", { timeoutMs: 1_000 }),
+      /模型接口响应过大/,
+    );
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
