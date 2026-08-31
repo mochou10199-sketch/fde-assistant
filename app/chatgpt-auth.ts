@@ -17,18 +17,21 @@ const PERCENT_ENCODED_UTF8 = "percent-encoded-utf-8";
 const SIGN_IN_PATH = "/signin-with-chatgpt";
 const SIGN_OUT_PATH = "/signout-with-chatgpt";
 const CALLBACK_PATH = "/callback";
+const MAX_USER_ID_LENGTH = 256;
+const MAX_EMAIL_LENGTH = 320;
+const MAX_FULL_NAME_LENGTH = 256;
 
 export async function getChatGPTUser(): Promise<ChatGPTUser | null> {
   const requestHeaders = await headers();
-  const userId = requestHeaders.get(USER_ID_HEADER);
-  const email = requestHeaders.get(USER_EMAIL_HEADER);
+  const userId = safeHeader(requestHeaders.get(USER_ID_HEADER), MAX_USER_ID_LENGTH);
+  const email = safeHeader(requestHeaders.get(USER_EMAIL_HEADER), MAX_EMAIL_LENGTH);
   if (!userId || !email) return null;
 
-  const encodedFullName = requestHeaders.get(USER_FULL_NAME_HEADER);
+  const encodedFullName = safeHeader(requestHeaders.get(USER_FULL_NAME_HEADER), MAX_FULL_NAME_LENGTH * 12);
   const fullName =
     encodedFullName &&
     requestHeaders.get(USER_FULL_NAME_ENCODING_HEADER) === PERCENT_ENCODED_UTF8
-      ? safeDecodeURIComponent(encodedFullName)
+      ? safeHeader(safeDecodeURIComponent(encodedFullName), MAX_FULL_NAME_LENGTH)
       : null;
 
   return {
@@ -87,4 +90,9 @@ function safeDecodeURIComponent(value: string): string | null {
   } catch {
     return null;
   }
+}
+
+function safeHeader(value: string | null, maxLength: number): string | null {
+  if (!value || value.length > maxLength || /[\r\n]/.test(value)) return null;
+  return value.trim() || null;
 }
