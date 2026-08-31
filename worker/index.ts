@@ -42,20 +42,27 @@ function withSecurityHeaders(response: Response, request: Request) {
 
 const worker = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
+    try {
+      const url = new URL(request.url);
 
-    if (url.pathname === "/_vinext/image") {
-      const allowedWidths = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES];
-      return withSecurityHeaders(await handleImageOptimization(request, {
-        fetchAsset: (path) => env.ASSETS.fetch(new Request(new URL(path, request.url))),
-        transformImage: async (body, { width, format, quality }) => {
-          const result = await env.IMAGES.input(body).transform(width > 0 ? { width } : {}).output({ format, quality });
-          return result.response();
-        },
-      }, allowedWidths), request);
+      if (url.pathname === "/_vinext/image") {
+        if (!env.ASSETS || !env.IMAGES) return withSecurityHeaders(new Response("Image service unavailable", { status: 503 }), request);
+        const allowedWidths = [...DEFAULT_DEVICE_SIZES, ...DEFAULT_IMAGE_SIZES];
+        return withSecurityHeaders(await handleImageOptimization(request, {
+          fetchAsset: (path) => env.ASSETS.fetch(new Request(new URL(path, request.url))),
+          transformImage: async (body, { width, format, quality }) => {
+            const result = await env.IMAGES.input(body).transform(width > 0 ? { width } : {}).output({ format, quality });
+            return result.response();
+          },
+        }, allowedWidths), request);
+      }
+
+      return withSecurityHeaders(await handler.fetch(request, env, ctx), request);
+    } catch {
+      // Keep unexpected worker failures from returning an unprotected platform
+      // error page or leaking an implementation detail to a public caller.
+      return withSecurityHeaders(new Response("Internal Server Error", { status: 500 }), request);
     }
-
-    return withSecurityHeaders(await handler.fetch(request, env, ctx), request);
   },
 };
 

@@ -25,6 +25,7 @@ export async function probeModelConnection(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ ...config, question: "连接测试", testOnly: true }),
+    redirect: "error",
     signal,
   });
   const data = await response.json().catch(() => ({})) as Partial<ModelConnectionResult>;

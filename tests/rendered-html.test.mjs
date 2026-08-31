@@ -71,7 +71,7 @@ test("server-renders the FDE assistant workbench", async () => {
 });
 
 test("keeps AI access server-side and documents local configuration", async () => {
-  const [route, generateRoute, llm, component, markdown, readiness, config, packageJson, generationStore, projectValidation] = await Promise.all([
+  const [route, generateRoute, llm, component, markdown, readiness, config, packageJson, generationStore, projectValidation, worker] = await Promise.all([
     readFile(new URL("../app/api/ask/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/api/generate/route.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/lib/llm.ts", import.meta.url), "utf8"),
@@ -82,6 +82,7 @@ test("keeps AI access server-side and documents local configuration", async () =
     readFile(new URL("../package.json", import.meta.url), "utf8"),
     readFile(new URL("../app/lib/generation-store.ts", import.meta.url), "utf8"),
     readFile(new URL("../app/lib/project-validation.ts", import.meta.url), "utf8"),
+    readFile(new URL("../worker/index.ts", import.meta.url), "utf8"),
   ]);
 
   assert.match(route, /testOnly/);
@@ -172,10 +173,11 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /const savedProject = saveProjectSnapshot/);
   assert.match(component, /const checkpointSaved = saveGenerationCheckpoint/);
   assert.match(component, /else if \(checkpointSaved\)/);
-  assert.match(component, /if \(savedProject\) \{\s*clearSavedDraft\(\);\s*clearGenerationCheckpoint\(\);/);
+  assert.match(component, /if \(savedProject\) \{\s*const draftCleared = clearSavedDraft\(\);\s*const checkpointCleared = clearGenerationCheckpoint\(\);/);
   assert.match(component, /本机保存失败；检查点已保留/);
   assert.match(component, /本机无法保存；请立即导出结果/);
-  assert.match(component, /let persisted = false/);
+  assert.match(component, /let configPersisted = false/);
+  assert.match(component, /let secretPersisted = !nextConfig\.apiKey/);
   assert.match(component, /未能持久化；请勿刷新页面并尽快测试连接/);
   assert.match(component, /持久化配置删除失败/);
   assert.match(component, /canResumeGeneration && generationIdRef\.current/);
@@ -187,6 +189,13 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /generation-persistence-warning/);
   assert.match(component, /生成检查点仍保留，请检查浏览器存储权限/);
   assert.match(component, /setPersistenceWarning\(""\);\s+let checkpoint/);
+  assert.match(component, /function clearGenerationCheckpoint\(\)[\s\S]*return !hasStorage \|\| cleared/);
+  assert.match(component, /saved\.nextBatch > 0 && saved\.nextBatch < pipelineBatches\.length/);
+  assert.match(component, /const restored = saved && draft/);
+  assert.match(component, /本机完整项目已保存，但旧草稿或生成检查点未能完全清除/);
+  assert.match(component, /旧项目副本未能完全清除/);
+  assert.match(component, /redirect: "error"/);
+  assert.match(await readFile(new URL("../app/lib/model-connection.ts", import.meta.url), "utf8"), /redirect: "error"/);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
   assert.ok(generateProjectSource.indexOf("generationCheckpointStorageKey") < generateProjectSource.indexOf("if (!modelConfig.configured && !serverModelConfigured)"), "生成前必须先恢复检查点，再检查模型配置");
   const preflightGuardSource = generateProjectSource.slice(generateProjectSource.indexOf('if (modelTestStatus !== "model")'), generateProjectSource.indexOf("const requestController = new AbortController()"));
@@ -250,8 +259,10 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(projectValidation, /function isArchitectureItem/);
   assert.match(projectValidation, /function isReadinessCheck/);
   assert.match(projectValidation, /function isEngineering/);
-  assert.match(projectValidation, /auditProject\(value as Project\)/);
+  assert.match(projectValidation, /auditProject\(value as Project, validatedReadiness\.revisionCount\)/);
   assert.match(projectValidation, /value\.checks\.every\(isReadinessCheck\)/);
+  assert.match(worker, /!env\.ASSETS \|\| !env\.IMAGES/);
+  assert.match(worker, /Internal Server Error/);
 });
 
 test("returns explicit local mode without credentials", async () => {

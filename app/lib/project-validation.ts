@@ -215,11 +215,24 @@ function isReadiness(value: unknown): value is DevelopmentReadiness {
     && hasStrings(value, ["summary", "auditedAt"])
     && typeof value.revisionCount === "number"
     && Number.isInteger(value.revisionCount)
+    && value.revisionCount >= 0
+    && value.revisionCount <= 2
     && (value.status === "ready" || value.status === "needs_revision" || value.status === "blocked")
     && Array.isArray(value.stages)
     && value.stages.every(isReadinessStage)
     && Array.isArray(value.issues)
     && value.issues.every(isReadinessCheck);
+}
+
+function comparableReadiness(value: DevelopmentReadiness) {
+  return JSON.stringify({
+    score: value.score,
+    threshold: value.threshold,
+    status: value.status,
+    summary: value.summary,
+    stages: value.stages,
+    issues: value.issues,
+  });
 }
 
 function isEngineering(value: unknown) {
@@ -279,8 +292,9 @@ export function isRestorableProject(value: unknown, requireReadiness = true): va
   const validatedReadiness = isReadiness(readiness) ? readiness : null;
 
   try {
-    const audited = auditProject(value as Project);
-    return validatedReadiness === null || (audited.score === validatedReadiness.score && audited.status === validatedReadiness.status);
+    if (validatedReadiness === null) return true;
+    const audited = auditProject(value as Project, validatedReadiness.revisionCount);
+    return comparableReadiness(audited) === comparableReadiness(validatedReadiness);
   } catch {
     return false;
   }

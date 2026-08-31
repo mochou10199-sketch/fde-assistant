@@ -51,6 +51,10 @@ test("rejects malformed nested project data before it reaches renderers", async 
   const malformedReadiness = minimalProject();
   malformedReadiness.readiness = { score: 0, threshold: 90, status: "blocked", summary: "摘要", revisionCount: 0, auditedAt: new Date().toISOString(), stages: [{ id: "decompose", label: "需求拆解", score: 0, status: "fail", checks: [null] }], issues: [] };
   assert.equal(isRestorableProject(malformedReadiness, false), false);
+
+  const forgedReadiness = minimalProject();
+  forgedReadiness.readiness = { score: 0, threshold: 90, status: "blocked", summary: "摘要", revisionCount: 0, auditedAt: new Date().toISOString(), stages: [], issues: [] };
+  assert.equal(isRestorableProject(forgedReadiness, false), false);
 });
 
 test("accepts a structurally valid draft without requiring readiness", async () => {

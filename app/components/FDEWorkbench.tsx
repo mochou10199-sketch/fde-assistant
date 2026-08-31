@@ -154,7 +154,8 @@ function readSavedGeneration() {
     }
     try {
       const saved = JSON.parse(raw) as SavedGeneration;
-      if (saved && typeof saved.idea === "string" && saved.idea.trim() && typeof saved.model === "string" && saved.model.trim() && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && isRecord(saved.checkpoint) && (saved.generationId === undefined || isValidGenerationId(saved.generationId))) return saved;
+      if (saved && typeof saved.idea === "string" && saved.idea.trim() && typeof saved.model === "string" && saved.model.trim() && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch < pipelineBatches.length && isRecord(saved.checkpoint) && (saved.generationId === undefined || isValidGenerationId(saved.generationId))) return saved;
+      removeStorageValue(storage, key);
     } catch {
       // Try the next storage location without replacing a valid checkpoint.
       if (storage) removeStorageValue(storage, key);
@@ -179,11 +180,15 @@ function saveGenerationCheckpoint(saved: SavedGeneration) {
 }
 
 function clearGenerationCheckpoint() {
+  let cleared = true;
+  let hasStorage = false;
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
     if (!storage) continue;
-    removeStorageValue(storage, generationCheckpointStorageKey);
-    removeStorageValue(storage, legacyGenerationCheckpointStorageKey);
+    hasStorage = true;
+    cleared = removeStorageValue(storage, generationCheckpointStorageKey) && cleared;
+    cleared = removeStorageValue(storage, legacyGenerationCheckpointStorageKey) && cleared;
   }
+  return !hasStorage || cleared;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -234,9 +239,14 @@ function saveProjectSnapshot(idea: string, project: Project, confirmedStages: re
 }
 
 function clearSavedProject() {
+  let cleared = true;
+  let hasStorage = false;
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
-    if (storage) removeStorageValue(storage, savedProjectStorageKey);
+    if (!storage) continue;
+    hasStorage = true;
+    cleared = removeStorageValue(storage, savedProjectStorageKey) && cleared;
   }
+  return !hasStorage || cleared;
 }
 
 function readSavedDraft() {
@@ -283,9 +293,14 @@ function saveDraftSnapshot(idea: string, project: Project, confirmedStages: read
 }
 
 function clearSavedDraft() {
+  let cleared = true;
+  let hasStorage = false;
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
-    if (storage) removeStorageValue(storage, savedDraftStorageKey);
+    if (!storage) continue;
+    hasStorage = true;
+    cleared = removeStorageValue(storage, savedDraftStorageKey) && cleared;
   }
+  return !hasStorage || cleared;
 }
 
 function resumeBatchIndex(saved: SavedGeneration) {
@@ -496,7 +511,7 @@ export function FDEWorkbench() {
       const hasLocalRecovery = Boolean(readSavedProject() || readSavedDraft() || readSavedGeneration());
       setServerRecoveryLoading(true);
       try {
-        const listResponse = await fetch("/api/generate", { headers: { Accept: "application/json" } });
+        const listResponse = await fetch("/api/generate", { headers: { Accept: "application/json" }, redirect: "error" });
         const listPayload = await listResponse.json().catch(() => ({})) as { jobs?: ServerGenerationSummary[]; runtime?: RuntimeSurface; serverModelConfigured?: boolean; serverModel?: { model?: string; provider?: string; baseUrl?: string } | null };
         if (!cancelled) {
           if (listPayload.runtime === "hosted" || listPayload.runtime === "local") setRuntimeSurface(listPayload.runtime);
@@ -533,21 +548,24 @@ export function FDEWorkbench() {
     const timer = window.setTimeout(() => {
       try {
         const saved = readSavedProject();
-        const draft = saved ? null : readSavedDraft();
-        const restored = saved ?? draft;
+        const draft = readSavedDraft();
+        const restored = saved && draft
+          ? Date.parse(saved.savedAt) >= Date.parse(draft.savedAt) ? saved : draft
+          : saved ?? draft;
         if (!restored) return;
+        const restoredSavedProject = restored === saved;
         generationIdRef.current = restored.generationId ?? null;
         generationCheckpointRef.current = null;
         setPersistenceWarning("");
         setIdea(restored.idea);
         setProject(restored.project);
-        setProjectStatus(saved && !saved.draft && saved.project.readiness?.status === "ready" ? "ready" : "draft");
+        setProjectStatus(restoredSavedProject && !saved?.draft && restored.project.readiness?.status === "ready" ? "ready" : "draft");
         setActiveStage(restored.confirmedStages.at(-1) ? stages[Math.min(stages.findIndex((stage) => stage.id === restored.confirmedStages.at(-1)) + 1, stages.length - 1)].id : "decompose");
         setConfirmedStages(restored.confirmedStages);
         setGenerationStep(generationPhases.length);
         setCompletedStageCount(generationPhases.length);
         setGenerationMode("model");
-        setGenerationMessage(`${saved && !saved.draft ? "已恢复本机保存的项目" : "已恢复本机草稿"}“${restored.project.title || "未命名项目"}”，最近保存于 ${new Date(restored.savedAt).toLocaleString("zh-CN")}。请重新审计草稿后再确认阶段。`);
+        setGenerationMessage(`${restoredSavedProject && !saved?.draft ? "已恢复本机保存的项目" : "已恢复本机草稿"}“${restored.project.title || "未命名项目"}”，最近保存于 ${new Date(restored.savedAt).toLocaleString("zh-CN")}。请重新审计草稿后再确认阶段。`);
       } catch {
         clearSavedProject();
         clearSavedDraft();
@@ -586,11 +604,13 @@ export function FDEWorkbench() {
     if (!isProjectReady || !project.provenance || !project.readiness) return;
     const saved = saveProjectSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined, projectStatus === "draft");
     if (saved) {
-      if (generationCheckpointRef.current) {
-        clearGenerationCheckpoint();
+      const checkpointCleared = generationCheckpointRef.current ? clearGenerationCheckpoint() : true;
+      if (checkpointCleared) {
         generationCheckpointRef.current = null;
+        setPersistenceWarning("");
+      } else {
+        setPersistenceWarning("本机项目状态已保存，但旧生成检查点无法清除；刷新后不会自动覆盖当前项目，请检查浏览器存储权限。");
       }
-      setPersistenceWarning("");
     } else {
       setPersistenceWarning(generationCheckpointRef.current
         ? "本机未能保存最新项目状态；当前页面结果仍可导出。生成检查点仍保留，请检查浏览器存储权限。"
@@ -625,7 +645,7 @@ export function FDEWorkbench() {
   async function restoreServerGeneration(generationId: string) {
     setServerRecoveryLoading(true);
     try {
-      const response = await fetch(`/api/generate?generationId=${encodeURIComponent(generationId)}`, { headers: { Accept: "application/json" } });
+      const response = await fetch(`/api/generate?generationId=${encodeURIComponent(generationId)}`, { headers: { Accept: "application/json" }, redirect: "error" });
       if (!response.ok) {
         notify("服务端任务暂时无法读取，请稍后重试。");
         return;
@@ -694,7 +714,7 @@ export function FDEWorkbench() {
 
   function requestServerGenerationDeletion(generationId: string | null) {
     if (!generationId) return;
-    void fetch(`/api/generate?generationId=${encodeURIComponent(generationId)}`, { method: "DELETE", headers: { Accept: "application/json" } }).then((response) => {
+    void fetch(`/api/generate?generationId=${encodeURIComponent(generationId)}`, { method: "DELETE", headers: { Accept: "application/json" }, redirect: "error" }).then((response) => {
       if (!response.ok && response.status !== 404 && !(response.status === 503 && runtimeSurface !== "hosted")) notify("本机结果已清除，但服务端任务未能删除，请稍后在任务列表中重试。");
     }).catch(() => notify("本机结果已清除，但服务端任务未能删除，请检查网络后重试。"));
   }
@@ -784,24 +804,36 @@ export function FDEWorkbench() {
       configured: true,
     };
 
-    let persisted = false;
-    try {
-      window.localStorage.setItem(modelConfigStorageKey, JSON.stringify({
-        model: nextConfig.model,
-        provider: nextConfig.provider,
-        baseUrl: nextConfig.baseUrl,
-        configured: true,
-      }));
-      if (nextConfig.apiKey) {
-        window.sessionStorage.setItem(modelSecretStorageKey, nextConfig.apiKey);
-      } else {
-        window.sessionStorage.removeItem(modelSecretStorageKey);
+    const localStorage = getBrowserStorage("localStorage");
+    const sessionStorage = getBrowserStorage("sessionStorage");
+    let configPersisted = false;
+    let secretPersisted = !nextConfig.apiKey;
+    if (localStorage) {
+      try {
+        localStorage.setItem(modelConfigStorageKey, JSON.stringify({
+          model: nextConfig.model,
+          provider: nextConfig.provider,
+          baseUrl: nextConfig.baseUrl,
+          configured: true,
+        }));
+        configPersisted = true;
+      } catch {
+        // The active page still uses the new config; report the persistence failure below.
       }
-      persisted = true;
-    } catch {
-      // The configuration still applies to the active page, but the next
-      // refresh may not be able to restore it.
     }
+    if (sessionStorage) {
+      if (nextConfig.apiKey) {
+        try {
+          sessionStorage.setItem(modelSecretStorageKey, nextConfig.apiKey);
+          secretPersisted = true;
+        } catch {
+          // Keep the active page usable without claiming the key survived a refresh.
+        }
+      } else {
+        secretPersisted = removeStorageValue(sessionStorage, modelSecretStorageKey);
+      }
+    }
+    const persisted = configPersisted && secretPersisted;
 
     const effectiveConfig = isHostedEnvironment && serverModelConfigured && !nextConfig.apiKey && serverModelDefaults ? serverModelDefaults : nextConfig;
     setModelConfig(effectiveConfig);
@@ -857,16 +889,16 @@ export function FDEWorkbench() {
         generationId = generationCheckpointRef.current.generationId && /^[A-Za-z0-9_-]{8,128}$/.test(generationCheckpointRef.current.generationId) ? generationCheckpointRef.current.generationId : generationId;
       } else {
         generationCheckpointRef.current = null;
-        clearGenerationCheckpoint();
+        if (!clearGenerationCheckpoint()) setPersistenceWarning("旧生成检查点无法从浏览器存储中清除；当前页面会按新想法生成，但刷新前请检查浏览器存储权限。");
       }
     } catch {
       generationCheckpointRef.current = null;
-      clearGenerationCheckpoint();
+      if (!clearGenerationCheckpoint()) setPersistenceWarning("旧生成检查点无法从浏览器存储中清除；当前页面会按新想法生成，但刷新前请检查浏览器存储权限。");
     }
 
     const hasCheckpoint = startBatch > 0 && Object.keys(checkpoint).length > 0;
     const savedProject = readSavedProject();
-    if (savedProject && savedProject.idea !== rawIdea) clearSavedProject();
+    if (savedProject && savedProject.idea !== rawIdea && !clearSavedProject()) setPersistenceWarning("旧项目副本无法从浏览器存储中清除；当前页面会按新想法生成，但刷新前请检查浏览器存储权限。");
     if (!modelConfig.configured && !serverModelConfigured) {
       if (!hasCheckpoint) {
         setProject(emptyProject(rawIdea));
@@ -948,8 +980,9 @@ export function FDEWorkbench() {
     generationIdRef.current = generationId;
 
     setProjectStatus("generating");
-    clearSavedProject();
-    clearSavedDraft();
+    const projectStorageCleared = clearSavedProject();
+    const draftStorageCleared = clearSavedDraft();
+    if (!projectStorageCleared || !draftStorageCleared) setPersistenceWarning("旧项目副本未能完全清除；当前页面仍会继续生成，但刷新后可能恢复旧版本，请检查浏览器存储权限。");
     setProject(emptyProject(rawIdea));
     setGenerationStep(pipelineBatches[startBatch]?.phaseIndex ?? 0);
     setCompletedStageCount(startBatch > 0 ? pipelineBatches[startBatch - 1].completedStageCount : 0);
@@ -1005,6 +1038,7 @@ export function FDEWorkbench() {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: requestBody,
+              redirect: "error",
               signal: batchController.signal,
             });
             data = await response.json().catch(() => ({})) as typeof data;
@@ -1043,10 +1077,10 @@ export function FDEWorkbench() {
           if (data.mode === "model" && data.project) {
             const savedProject = saveProjectSnapshot(rawIdea, data.project, [], generationId, false);
             if (savedProject) {
-              clearSavedDraft();
-              clearGenerationCheckpoint();
-              generationCheckpointRef.current = null;
-              setPersistenceWarning("");
+              const draftCleared = clearSavedDraft();
+              const checkpointCleared = clearGenerationCheckpoint();
+              generationCheckpointRef.current = checkpointCleared ? null : generationCheckpointRef.current;
+              setPersistenceWarning(draftCleared && checkpointCleared ? "" : "本机完整项目已保存，但旧草稿或生成检查点未能完全清除；刷新后将优先恢复最新项目，请检查浏览器存储权限。");
             } else if (checkpointSaved) {
               clearSavedDraft();
               setPersistenceWarning("本机项目副本保存失败，但完整检查点已保留；请先导出结果或清理浏览器存储空间。");
@@ -1121,12 +1155,10 @@ export function FDEWorkbench() {
     clearGenerationTimers();
     generationRequest.current?.abort();
     generationRequest.current = null;
-    clearGenerationCheckpoint();
-    clearSavedProject();
-    clearSavedDraft();
+    const storageCleared = clearGenerationCheckpoint() && clearSavedProject() && clearSavedDraft();
     generationIdRef.current = null;
     generationCheckpointRef.current = null;
-    setPersistenceWarning("");
+    setPersistenceWarning(storageCleared ? "" : "浏览器无法完全清除上一次生成结果；当前页面已重置，但刷新后可能恢复旧数据，请检查浏览器存储权限。");
     requestServerGenerationDeletion(previousGenerationId);
     setProject(emptyProject(idea));
     setProjectStatus("idle");
@@ -1153,12 +1185,10 @@ export function FDEWorkbench() {
     clearGenerationTimers();
     generationRequest.current?.abort();
     generationRequest.current = null;
-    clearGenerationCheckpoint();
-    clearSavedProject();
-    clearSavedDraft();
+    const storageCleared = clearGenerationCheckpoint() && clearSavedProject() && clearSavedDraft();
     generationIdRef.current = null;
     generationCheckpointRef.current = null;
-    setPersistenceWarning("");
+    setPersistenceWarning(storageCleared ? "" : "浏览器无法完全清除旧数据；当前页面已创建空白项目，但刷新后可能恢复旧数据，请检查浏览器存储权限。");
     requestServerGenerationDeletion(previousGenerationId);
     setIdea("");
     setProject(emptyProject());
@@ -1203,8 +1233,7 @@ export function FDEWorkbench() {
     setProject((current) => { const next = { ...current, brief: { ...current.brief, [field]: value } }; delete next.readiness; return next; });
     setProjectStatus("draft");
     setConfirmedStages([]);
-    clearSavedProject();
-    clearSavedDraft();
+    if (!clearSavedProject() || !clearSavedDraft()) setPersistenceWarning("旧项目副本未能完全清除；本次编辑仍在当前页面和草稿中，但刷新后可能恢复旧版本，请检查浏览器存储权限。");
   }
 
   function reAuditDraft() {
@@ -1215,8 +1244,9 @@ export function FDEWorkbench() {
       setConfirmedStages([]);
       setActiveStage("decompose");
       if (readiness.status === "ready") {
-        clearSavedDraft();
-        notify("修改已通过自动审计，请从需求拆解开始按顺序确认。");
+        const draftCleared = clearSavedDraft();
+        setPersistenceWarning(draftCleared ? "" : "审计已通过，但旧草稿副本无法清除；当前页面结果可继续使用，请检查浏览器存储权限。");
+        notify(draftCleared ? "修改已通过自动审计，请从需求拆解开始按顺序确认。" : "修改已通过审计，但旧草稿清除失败。");
       } else {
         notify("修改仍包含审计问题，请根据开发准入审查结果继续修订。");
       }
