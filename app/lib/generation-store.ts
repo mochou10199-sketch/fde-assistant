@@ -298,6 +298,34 @@ export async function claimGenerationBatch(input: {
   }
 }
 
+export async function releaseGenerationBatch(input: {
+  generationId: string;
+  ownerId: string;
+  expectedBatch: number;
+  token: string;
+  error: string;
+}) {
+  const db = await getD1();
+  if (!db || !input.generationId || !input.ownerId || !input.token || !(await ensureSchema(db))) return false;
+  try {
+    const result = await db.prepare(`
+      UPDATE generation_jobs
+      SET status = 'failed', error_text = ?, active_batch = NULL, active_token = NULL, active_started_at = NULL, updated_at = CURRENT_TIMESTAMP
+      WHERE generation_id = ? AND owner_id = ? AND next_batch = ? AND active_batch = ? AND active_token = ?
+    `).bind(
+      input.error.slice(0, maxGenerationErrorLength),
+      input.generationId,
+      input.ownerId,
+      input.expectedBatch,
+      input.expectedBatch,
+      input.token,
+    ).run();
+    return (result.meta?.changes ?? 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function saveGenerationJob(job: Omit<GenerationJob, "createdAt" | "updatedAt">, claim?: { expectedBatch: number; token: string }) {
   const db = await getD1();
   if (!db || !job.generationId || !job.ownerId || !(await ensureSchema(db))) return false;

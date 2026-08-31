@@ -411,6 +411,7 @@ export function FDEWorkbench() {
   const generationTimers = useRef<number[]>([]);
   const generationRequest = useRef<AbortController | null>(null);
   const generationIdRef = useRef<string | null>(null);
+  const toastTimer = useRef<number | null>(null);
 
   const activeStageIndex = stages.findIndex((stage) => stage.id === activeStage);
   const isProjectReady = projectStatus === "ready" || projectStatus === "draft";
@@ -567,6 +568,10 @@ export function FDEWorkbench() {
     saveDraftSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined);
   }, [confirmedStages, idea, project, projectStatus]);
 
+  useEffect(() => () => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+  }, []);
+
   function clearGenerationTimers() {
     generationTimers.current.forEach((timer) => window.clearTimeout(timer));
     generationTimers.current = [];
@@ -574,7 +579,11 @@ export function FDEWorkbench() {
 
   function notify(message: string) {
     setToast(message);
-    window.setTimeout(() => setToast(""), 2600);
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => {
+      toastTimer.current = null;
+      setToast("");
+    }, 2600);
   }
 
   async function restoreServerGeneration(generationId: string) {

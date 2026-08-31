@@ -26,7 +26,7 @@ import {
 import type { Project } from "../../lib/project-types";
 import { auditProject } from "../../lib/readiness";
 import { authenticationFailure, crossOriginFailure, getRequestOwnerId, isHostedProductionRequest, isJsonObject, isLocalRequest, jsonResponse, MAX_GENERATE_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
-import { claimGenerationBatch, deleteGenerationJob, findActiveGenerationJob, getGenerationJob, listGenerationJobs, readGenerationJob, saveGenerationJob, type GenerationBatchClaim } from "../../lib/generation-store";
+import { claimGenerationBatch, deleteGenerationJob, findActiveGenerationJob, getGenerationJob, listGenerationJobs, readGenerationJob, releaseGenerationBatch, saveGenerationJob, type GenerationBatchClaim } from "../../lib/generation-store";
 
 const pipelineStages = [
   "foundation",
@@ -293,7 +293,10 @@ function completedStageCountForBatch(nextBatch: number) {
   if (nextBatch <= 4) return 4;
   if (nextBatch <= 5) return 5;
   if (nextBatch <= 6) return 6;
-  if (nextBatch < totalPipelineBatches - 1) return 7;
+  // The engineering-operations batch is index 22 and leaves the audit batch
+  // (index 23) pending. Only a cursor at the end of the full pipeline means
+  // all eight user-facing stages are complete.
+  if (nextBatch < totalPipelineBatches) return 7;
   return 8;
 }
 
@@ -2254,6 +2257,7 @@ export async function POST(request: Request) {
           activeStartedAt: null,
         }, claim ? { expectedBatch, token: claim.token } : undefined);
         if (claim && !saved) {
+          await releaseGenerationBatch({ generationId, ownerId, expectedBatch, token: claim.token, error: "生成结果保存失败，当前批次已释放，请重试。" });
           return jsonResponse({ mode: "error", generationId, retryable: true, error: "生成结果未能安全写入检查点，请重试当前批次。" }, { status: 409 });
         }
       }
@@ -2277,7 +2281,7 @@ export async function POST(request: Request) {
       const issues = error instanceof BatchValidationError ? error.issues : error instanceof ReadinessAuditError ? error.issues : [];
       const failureKind = classifyGenerationFailure(error);
       if (generationId) {
-        await saveGenerationJob({
+        const saved = await saveGenerationJob({
           generationId,
           ownerId,
           idea,
@@ -2291,6 +2295,9 @@ export async function POST(request: Request) {
           activeToken: null,
           activeStartedAt: null,
         }, claim ? { expectedBatch, token: claim.token } : undefined);
+        if (claim && !saved) {
+          await releaseGenerationBatch({ generationId, ownerId, expectedBatch, token: claim.token, error: getLlmErrorMessage(error) });
+        }
       }
       return jsonResponse({
         mode: failureKind === "connection_error" ? "fallback" : "error",

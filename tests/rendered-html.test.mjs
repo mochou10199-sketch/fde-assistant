@@ -154,6 +154,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /firstUnconfirmedStageIndex/);
   assert.match(component, /重新审计修改/);
   assert.match(component, /server-recovery-card/);
+  assert.match(component, /toastTimer/);
   assert.match(component, /isHostedBrowser/);
   assert.match(component, /每位用户可单独配置/);
   assert.match(component, /需输入模型密钥/);
@@ -212,6 +213,10 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(generateRoute, /新的生产任务必须从第一个批次开始/);
   assert.match(generationStore, /Production schema changes must come/);
   assert.match(generationStore, /generation_jobs_one_running_per_owner_idx/);
+  assert.match(generationStore, /export async function releaseGenerationBatch/);
+  assert.match(generateRoute, /releaseGenerationBatch/);
+  assert.match(generateRoute, /当前批次已释放，请重试/);
+  assert.match(generateRoute, /nextBatch < totalPipelineBatches\) return 7/);
 });
 
 test("returns explicit local mode without credentials", async () => {
