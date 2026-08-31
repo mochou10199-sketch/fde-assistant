@@ -23,14 +23,14 @@ async function render() {
   );
 }
 
-async function callApi(path, body) {
+async function callApi(path, body, headers = { "content-type": "application/json" }, requestOrigin = "http://localhost") {
   const workerUrl = new URL("../dist/server/index.js", import.meta.url);
   workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}-${Math.random()}`);
   const { default: worker } = await import(workerUrl.href);
   return worker.fetch(
-    new Request(`http://localhost${path}`, {
+    new Request(`${requestOrigin}${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
       body: JSON.stringify(body),
     }),
     {
@@ -83,6 +83,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   ]);
 
   assert.match(route, /testOnly/);
+  assert.match(route, /crossOriginFailure/);
   assert.match(route, /mode: "model"/);
   assert.match(route, /当前请求没有可用的 API Key/);
   assert.match(route, /合法 JSON 对象/);
@@ -134,6 +135,8 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(llm, /鉴权失败/);
   assert.match(llm, /模型接口路径不存在/);
   assert.match(llm, /无法连接模型接口/);
+  assert.match(llm, /redirect: "error"/);
+  assert.match(llm, /credentialSource/);
   assert.match(component, /deepseek-v4-flash/);
   assert.match(component, /normalizeModelName/);
   assert.match(component, /probeModelConnection/);
@@ -161,7 +164,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /deepseek-v4\(\?:/);
   assert.match(component, /<ErrorStage /);
   const generateProjectSource = component.slice(component.indexOf("async function generateProject"), component.indexOf("function resetProject"));
-  assert.ok(generateProjectSource.indexOf("generationCheckpointStorageKey") < generateProjectSource.indexOf("if (!modelConfig.configured)"), "生成前必须先恢复检查点，再检查模型配置");
+  assert.ok(generateProjectSource.indexOf("generationCheckpointStorageKey") < generateProjectSource.indexOf("if (!modelConfig.configured && !serverModelConfigured)"), "生成前必须先恢复检查点，再检查模型配置");
   const preflightGuardSource = generateProjectSource.slice(generateProjectSource.indexOf('if (modelTestStatus !== "model")'), generateProjectSource.indexOf("const requestController = new AbortController()"));
   assert.doesNotMatch(preflightGuardSource, /setCompletedStageCount\(0\)/, "自动预检失败不得清空已恢复进度");
   assert.doesNotMatch(preflightGuardSource, /setProject\(emptyProject/, "自动预检失败不得覆盖已恢复项目状态");
@@ -203,6 +206,12 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(route, /isJsonObject/);
   assert.match(generateRoute, /请求体必须是 JSON 对象/);
   assert.match(generateRoute, /serverModelConfigured/);
+  assert.match(generateRoute, /findActiveGenerationJob/);
+  assert.match(generateRoute, /export async function DELETE/);
+  assert.match(generateRoute, /deleteGenerationJob/);
+  assert.match(generateRoute, /新的生产任务必须从第一个批次开始/);
+  assert.match(generationStore, /Production schema changes must come/);
+  assert.match(generationStore, /generation_jobs_one_running_per_owner_idx/);
 });
 
 test("returns explicit local mode without credentials", async () => {
@@ -248,4 +257,31 @@ test("does not answer project facts without a real data source", async () => {
   assert.equal(payload.result.kind, "no_data");
   assert.deepEqual(payload.result.projects, []);
   assert.match(payload.error, /未接入真实项目资料源/);
+});
+
+test("rejects cross-origin and non-JSON API requests before processing input", async () => {
+  const crossOrigin = await callApi("/api/ask", { question: "测试" }, { "content-type": "application/json", origin: "https://attacker.example" });
+  assert.equal(crossOrigin.status, 403);
+  assert.match((await crossOrigin.json()).error, /来源/);
+
+  const wrongContentType = await callApi("/api/ask", { question: "测试" }, { "content-type": "text/plain" });
+  assert.equal(wrongContentType.status, 415);
+  assert.match((await wrongContentType.json()).error, /application\/json/);
+});
+
+test("requires authenticated identity on non-local requests by default", async () => {
+  const previousRuntime = process.env.FDE_RUNTIME;
+  const previousAuth = process.env.FDE_AUTH_REQUIRED;
+  delete process.env.FDE_RUNTIME;
+  delete process.env.FDE_AUTH_REQUIRED;
+  try {
+    const response = await callApi("/api/ask", { question: "测试" }, { "content-type": "application/json" }, "https://public.example");
+    assert.equal(response.status, 401);
+    assert.match((await response.json()).error, /身份认证/);
+  } finally {
+    if (previousRuntime === undefined) delete process.env.FDE_RUNTIME;
+    else process.env.FDE_RUNTIME = previousRuntime;
+    if (previousAuth === undefined) delete process.env.FDE_AUTH_REQUIRED;
+    else process.env.FDE_AUTH_REQUIRED = previousAuth;
+  }
 });

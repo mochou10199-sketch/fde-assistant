@@ -7,7 +7,13 @@ const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 let rateLimitSchemaReady: Promise<boolean> | null = null;
 
 export function isProductionRuntime() {
-  return process.env.NODE_ENV === productionFlag || process.env.FDE_RUNTIME === productionFlag;
+  const configuredRuntime = process.env.FDE_RUNTIME?.trim().toLowerCase();
+  if (configuredRuntime === "local" || configuredRuntime === "development" || configuredRuntime === "test") return false;
+  if (configuredRuntime === productionFlag) return true;
+  // `vinext dev` sets NODE_ENV=development. A missing runtime flag everywhere
+  // else must fail closed so a public Worker cannot silently enable local DDL,
+  // unauthenticated behavior, or unrestricted model routing.
+  return process.env.NODE_ENV !== "development" && process.env.NODE_ENV !== "test";
 }
 
 export function isAuthenticationRequired() {
@@ -20,7 +26,7 @@ export function isAuthenticationRequired() {
 export function getRequestIdentity(request: Request) {
   const userId = request.headers.get("oai-authenticated-user-id")?.trim() ?? "";
   const email = request.headers.get("oai-authenticated-user-email")?.trim() ?? "";
-  if (!userId || !email || userId.length > 256 || email.length > 320) return null;
+  if (!userId || !email || userId.length > 256 || email.length > 320 || /[\r\n]/.test(`${userId}${email}`)) return null;
   return { userId, email };
 }
 
@@ -29,17 +35,41 @@ export function isJsonObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function getRequestOwnerId(request: Request) {
-  return getRequestIdentity(request)?.userId ?? (isProductionRuntime() ? "" : "local");
+  return getRequestIdentity(request)?.userId ?? (isLocalRequest(request) ? "local" : "");
 }
 
 export function isLocalRequest(request: Request) {
   const hostname = new URL(request.url).hostname;
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
+}
+
+export function isHostedProductionRequest(request: Request) {
+  // A non-local request is a hosted/staging boundary even if an environment
+  // variable was omitted during deployment. Failing closed here is safer than
+  // silently enabling local auth, runtime DDL, or BYOK behavior on a public URL.
+  return !isLocalRequest(request);
+}
+
+/** Reject browser requests that originate from another site. */
+export function crossOriginFailure(request: Request) {
+  const origin = request.headers.get("origin");
+  if (!origin) return null;
+  try {
+    if (new URL(origin).origin !== new URL(request.url).origin) {
+      return jsonResponse({ error: "请求来源不受信任。" }, { status: 403 });
+    }
+  } catch {
+    return jsonResponse({ error: "请求来源无效。" }, { status: 403 });
+  }
+  return null;
 }
 
 export function authenticationFailure(request: Request) {
   const localDevelopmentRequest = isLocalRequest(request) && process.env.FDE_AUTH_REQUIRED?.trim().toLowerCase() !== "true";
-  if (!isAuthenticationRequired() || localDevelopmentRequest || getRequestIdentity(request)) return null;
+  const hostedRequest = isHostedProductionRequest(request);
+  const configured = process.env.FDE_AUTH_REQUIRED?.trim().toLowerCase();
+  const authRequired = configured === "false" ? false : configured === "true" ? true : hostedRequest || isProductionRuntime();
+  if (!authRequired || localDevelopmentRequest || getRequestIdentity(request)) return null;
   return jsonResponse(
     { mode: "blocked", error: "请先通过 ChatGPT 身份认证后再使用项目生成服务。" },
     { status: 401, headers: { "WWW-Authenticate": "ChatGPT" } },
@@ -47,6 +77,10 @@ export function authenticationFailure(request: Request) {
 }
 
 export async function readJsonBody<T>(request: Request, maxBytes: number): Promise<{ body: T } | { response: Response }> {
+  const contentType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (contentType !== "application/json") {
+    return { response: jsonResponse({ error: "请求必须使用 application/json。" }, { status: 415 }) };
+  }
   const contentLength = Number(request.headers.get("content-length"));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     return { response: jsonResponse({ error: `请求体过大，不能超过 ${Math.ceil(maxBytes / 1024)} KB。` }, { status: 413 }) };
@@ -78,39 +112,44 @@ async function getRateLimitD1(): Promise<D1Database | null> {
   }
 }
 
-async function persistentRateLimit(key: string, limit: number, windowMs: number) {
+type PersistentRateLimitResult = { count: number; resetAt: number } | { unavailable: true } | null;
+
+async function persistentRateLimit(request: Request, key: string, limit: number, windowMs: number): Promise<PersistentRateLimitResult> {
+  const hostedProduction = isHostedProductionRequest(request);
   const db = await getRateLimitD1();
-  if (!db) return null;
+  if (!db) return hostedProduction ? { unavailable: true } : null;
   if (!rateLimitSchemaReady) {
-    rateLimitSchemaReady = db.prepare(`
-      CREATE TABLE IF NOT EXISTS request_rate_limits (
-        bucket_key TEXT PRIMARY KEY NOT NULL,
-        count INTEGER NOT NULL,
-        reset_at INTEGER NOT NULL
-      )
-    `).run().then(() => true).catch(() => {
-      rateLimitSchemaReady = null;
-      return false;
-    });
+    rateLimitSchemaReady = hostedProduction
+      ? Promise.resolve(true)
+      : db.prepare(`
+          CREATE TABLE IF NOT EXISTS request_rate_limits (
+            bucket_key TEXT PRIMARY KEY NOT NULL,
+            count INTEGER NOT NULL,
+            reset_at INTEGER NOT NULL
+          )
+        `).run().then(() => true).catch(() => {
+          rateLimitSchemaReady = null;
+          return false;
+        });
   }
-  if (!(await rateLimitSchemaReady)) return null;
+  if (!(await rateLimitSchemaReady)) return hostedProduction ? { unavailable: true } : null;
 
   const now = Date.now();
   const resetAt = now + windowMs;
   try {
     await db.prepare("DELETE FROM request_rate_limits WHERE reset_at < ?").bind(now - 60_000).run();
-    await db.prepare(`
+    const row = await db.prepare(`
       INSERT INTO request_rate_limits (bucket_key, count, reset_at)
       VALUES (?, 1, ?)
       ON CONFLICT(bucket_key) DO UPDATE SET
         count = CASE WHEN request_rate_limits.reset_at <= ? THEN 1 ELSE request_rate_limits.count + 1 END,
         reset_at = CASE WHEN request_rate_limits.reset_at <= ? THEN excluded.reset_at ELSE request_rate_limits.reset_at END
-    `).bind(key, resetAt, now, now).run();
-    const row = await db.prepare("SELECT count, reset_at FROM request_rate_limits WHERE bucket_key = ? LIMIT 1").bind(key).first<{ count: number; reset_at: number }>();
-    if (!row || !Number.isInteger(row.count) || !Number.isInteger(row.reset_at)) return null;
+      RETURNING count, reset_at
+    `).bind(key, resetAt, now, now).first<{ count: number; reset_at: number }>();
+    if (!row || !Number.isInteger(row.count) || !Number.isInteger(row.reset_at)) return hostedProduction ? { unavailable: true } : null;
     return { count: row.count, resetAt: row.reset_at };
   } catch {
-    return null;
+    return hostedProduction ? { unavailable: true } : null;
   }
 }
 
@@ -118,7 +157,14 @@ export async function rateLimitFailure(request: Request, bucket: string, limit: 
   const identity = getRequestIdentity(request)?.userId || request.headers.get("cf-connecting-ip") || "anonymous";
   const key = `${bucket}:${identity}`;
   const now = Date.now();
-  const entry = await persistentRateLimit(key, limit, windowMs) ?? (() => {
+  const persistent = await persistentRateLimit(request, key, limit, windowMs);
+  if (persistent && "unavailable" in persistent) {
+    return jsonResponse(
+      { mode: "blocked", error: "请求限流服务暂时不可用，为避免绕过安全限制，请稍后重试。" },
+      { status: 503, headers: { "Retry-After": "30" } },
+    );
+  }
+  const entry = persistent ?? (() => {
     const current = rateBuckets.get(key);
     const next = !current || current.resetAt <= now ? { count: 0, resetAt: now + windowMs } : current;
     next.count += 1;

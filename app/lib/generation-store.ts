@@ -1,3 +1,5 @@
+import { isProductionRuntime } from "./request-security";
+
 export type GenerationJobStatus = "running" | "failed" | "succeeded";
 
 export type GenerationJob = {
@@ -64,6 +66,9 @@ async function getD1(): Promise<D1Database | null> {
 }
 
 async function ensureSchema(db: D1Database) {
+  // Production schema changes must come from the checked-in D1 migrations.
+  // Runtime DDL can race across isolates and hide a failed deployment.
+  if (isProductionRuntime()) return true;
   if (!schemaReady) {
     schemaReady = (async () => {
       await db.prepare(`
@@ -94,6 +99,18 @@ async function ensureSchema(db: D1Database) {
         await db.prepare(`ALTER TABLE generation_jobs ADD COLUMN ${column[0]} ${column[1]}`).run().catch(() => undefined);
       }
       await db.prepare("CREATE INDEX IF NOT EXISTS generation_jobs_owner_updated_idx ON generation_jobs(owner_id, updated_at DESC)").run();
+      await db.prepare(`
+        UPDATE generation_jobs
+        SET status = 'failed', error_text = '检测到并发生成任务，已保留最新检查点；请从该任务继续。', active_batch = NULL, active_token = NULL, active_started_at = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE status = 'running'
+          AND EXISTS (
+            SELECT 1 FROM generation_jobs AS newer
+            WHERE newer.owner_id = generation_jobs.owner_id
+              AND newer.status = 'running'
+              AND (newer.updated_at > generation_jobs.updated_at OR (newer.updated_at = generation_jobs.updated_at AND newer.generation_id > generation_jobs.generation_id))
+          )
+      `).run();
+      await db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS generation_jobs_one_running_per_owner_idx ON generation_jobs(owner_id) WHERE status = 'running'").run();
       return true;
     })().catch(() => {
       schemaReady = null;
@@ -149,6 +166,30 @@ export async function readGenerationJob(generationId: string, ownerId: string): 
 export async function getGenerationJob(generationId: string, ownerId: string) {
   const result = await readGenerationJob(generationId, ownerId);
   return result.status === "available" ? result.job : null;
+}
+
+export async function findActiveGenerationJob(ownerId: string, excludeGenerationId = "") {
+  const db = await getD1();
+  if (!db || !ownerId || !(await ensureSchema(db))) return { status: "unavailable" as const, job: null };
+  try {
+    const row = await db.prepare("SELECT generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at, created_at, updated_at FROM generation_jobs WHERE owner_id = ? AND status = 'running' AND generation_id <> ? AND updated_at > datetime('now', '-10 minutes') ORDER BY updated_at DESC LIMIT 1")
+      .bind(ownerId, excludeGenerationId)
+      .first<GenerationJobRow>();
+    return { status: "available" as const, job: parseJob(row ?? null) };
+  } catch {
+    return { status: "unavailable" as const, job: null };
+  }
+}
+
+export async function deleteGenerationJob(generationId: string, ownerId: string) {
+  const db = await getD1();
+  if (!db || !generationId || !ownerId || !(await ensureSchema(db))) return "unavailable" as const;
+  try {
+    const result = await db.prepare("DELETE FROM generation_jobs WHERE generation_id = ? AND owner_id = ?").bind(generationId, ownerId).run();
+    return (result.meta?.changes ?? 0) > 0 ? "deleted" as const : "not_found" as const;
+  } catch {
+    return "unavailable" as const;
+  }
 }
 
 export async function listGenerationJobs(ownerId: string, limit = 20) {
@@ -234,6 +275,25 @@ export async function claimGenerationBatch(input: {
     if (job.activeBatch === input.expectedBatch && job.activeToken) return { status: "busy", job };
     return { status: "conflict", job };
   } catch {
+    // The partial unique index is the authoritative cross-isolate guard for
+    // one running job per user. If a concurrent insert hit that constraint,
+    // surface the existing job as busy instead of treating it as a storage
+    // outage. Other database errors still fail closed as unavailable.
+    try {
+      const activeRow = await db.prepare("SELECT generation_id, owner_id, idea, model, next_batch, checkpoint_json, project_json, status, error_text, active_batch, active_token, active_started_at, created_at, updated_at FROM generation_jobs WHERE owner_id = ? AND status = 'running' ORDER BY updated_at DESC LIMIT 1")
+        .bind(input.ownerId)
+        .first<GenerationJobRow>();
+      const activeJob = parseJob(activeRow ?? null);
+      if (activeJob && activeJob.generationId !== input.generationId) return { status: "busy", job: activeJob };
+
+      const job = await getGenerationJob(input.generationId, input.ownerId);
+      if (!job) return { status: "unavailable" };
+      if (job.nextBatch > input.expectedBatch) return { status: "already_complete", job };
+      if (job.activeBatch === input.expectedBatch && job.activeToken) return { status: "busy", job };
+      return { status: "conflict", job };
+    } catch {
+      // Preserve the unavailable result below when the follow-up read fails.
+    }
     return { status: "unavailable" };
   }
 }

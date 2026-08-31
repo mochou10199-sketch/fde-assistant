@@ -1,0 +1,54 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import ts from "typescript";
+
+async function loadLlmModule() {
+  const source = await readFile(new URL("../app/lib/llm.ts", import.meta.url), "utf8");
+  const standalone = source.replace(
+    'import { isProductionRuntime } from "./request-security";\n',
+    "const isProductionRuntime = () => process.env.NODE_ENV === \"production\" || process.env.FDE_RUNTIME === \"production\";\n",
+  );
+  const output = ts.transpileModule(standalone, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return import(`data:text/javascript;base64,${Buffer.from(output).toString("base64")}`);
+}
+
+test("production server credentials cannot be redirected by browser model fields", async () => {
+  const previous = {
+    runtime: process.env.FDE_RUNTIME,
+    key: process.env.OPENAI_API_KEY,
+    model: process.env.OPENAI_MODEL,
+    baseUrl: process.env.OPENAI_BASE_URL,
+  };
+  process.env.FDE_RUNTIME = "production";
+  process.env.OPENAI_API_KEY = "server-secret";
+  process.env.OPENAI_MODEL = "server-approved-model";
+  process.env.OPENAI_BASE_URL = "https://api.openai.com/v1/responses";
+  try {
+    const { resolveLlmConfig } = await loadLlmModule();
+    const serverConfig = resolveLlmConfig({ model: "expensive-user-model", provider: "Evil", baseUrl: "https://evil.api.openai.com/v1/responses", apiKey: "" }, { allowBrowserCredentials: false, enforceProductionPolicy: true });
+    assert.equal(serverConfig.model, "server-approved-model");
+    assert.equal(serverConfig.baseUrl, "https://api.openai.com/v1/responses");
+    assert.equal(serverConfig.apiKey, "server-secret");
+    assert.equal(serverConfig.credentialSource, "server");
+
+    const byokConfig = resolveLlmConfig({ model: "user-model", provider: "OpenAI", baseUrl: "https://api.openai.com/v1/responses", apiKey: "user-secret" }, { allowBrowserCredentials: true, enforceProductionPolicy: true });
+    assert.equal(byokConfig.model, "user-model");
+    assert.equal(byokConfig.apiKey, "user-secret");
+    assert.equal(byokConfig.credentialSource, "browser");
+
+    assert.throws(() => resolveLlmConfig({ model: "user-model", baseUrl: "https://evil.api.openai.com/v1/responses", apiKey: "user-secret" }, { allowBrowserCredentials: true, enforceProductionPolicy: true }), /允许列表/);
+    assert.throws(() => resolveLlmConfig({ model: "user-model", baseUrl: "https://api.openai.com/v1/responses?token=leak", apiKey: "user-secret" }, { allowBrowserCredentials: true, enforceProductionPolicy: true }), /查询参数/);
+  } finally {
+    if (previous.runtime === undefined) delete process.env.FDE_RUNTIME;
+    else process.env.FDE_RUNTIME = previous.runtime;
+    if (previous.key === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous.key;
+    if (previous.model === undefined) delete process.env.OPENAI_MODEL;
+    else process.env.OPENAI_MODEL = previous.model;
+    if (previous.baseUrl === undefined) delete process.env.OPENAI_BASE_URL;
+    else process.env.OPENAI_BASE_URL = previous.baseUrl;
+  }
+});

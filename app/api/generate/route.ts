@@ -1,4 +1,4 @@
-import { callLanguageModel, getLlmErrorMessage, hasServerLlmCredential, resolveLlmConfig, type LlmConfigInput, type ResolvedLlmConfig } from "../../lib/llm";
+import { callLanguageModel, getLlmErrorMessage, getServerLlmSummary, hasServerLlmCredential, resolveLlmConfig, type LlmConfigInput, type ResolvedLlmConfig } from "../../lib/llm";
 import { createDocumentRegistry, documentBlueprints, type DocumentBrief } from "../../lib/document-blueprints";
 import {
   engineeringContract,
@@ -25,8 +25,8 @@ import {
 } from "../../lib/engineering-contract";
 import type { Project } from "../../lib/project-types";
 import { auditProject } from "../../lib/readiness";
-import { authenticationFailure, getRequestOwnerId, isJsonObject, isLocalRequest, isProductionRuntime, jsonResponse, MAX_GENERATE_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
-import { claimGenerationBatch, getGenerationJob, listGenerationJobs, readGenerationJob, saveGenerationJob, type GenerationBatchClaim } from "../../lib/generation-store";
+import { authenticationFailure, crossOriginFailure, getRequestOwnerId, isHostedProductionRequest, isJsonObject, isLocalRequest, jsonResponse, MAX_GENERATE_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
+import { claimGenerationBatch, deleteGenerationJob, findActiveGenerationJob, getGenerationJob, listGenerationJobs, readGenerationJob, saveGenerationJob, type GenerationBatchClaim } from "../../lib/generation-store";
 
 const pipelineStages = [
   "foundation",
@@ -1939,8 +1939,13 @@ async function callValidatedBatch(config: ResolvedLlmConfig, stage: PipelineStag
       currentIssues = [issue("$", "type", "没有解析出完整 JSON 对象，可能被截断或混入说明文字")];
       continue;
     }
-    const repaired = applyValidationRepairs(current, parsed, currentIssues);
-    const normalized = options.normalize ? options.normalize(repaired) : repaired;
+    // Preserve the first invalid-but-parseable candidate as the repair base.
+    // Previously `current` stayed null after the first failed response, so a
+    // second response in the documented `{ repairs: [...] }` format could not
+    // be applied to the original object and repeated failures never converged.
+    const parsedCandidate: Record<string, unknown> = options.normalize ? options.normalize(parsed) : parsed;
+    const repaired: Record<string, unknown> = current ? applyValidationRepairs(current, parsedCandidate, currentIssues) : parsedCandidate;
+    const normalized: Record<string, unknown> = options.normalize ? options.normalize(repaired) : repaired;
     const nextIssues = validate(normalized);
     if (nextIssues.length === 0) return normalized;
     current = normalized;
@@ -2126,6 +2131,8 @@ async function executePipelineStage(config: ResolvedLlmConfig, idea: string, sta
 }
 
 export async function POST(request: Request) {
+  const originError = crossOriginFailure(request);
+  if (originError) return originError;
   const authError = authenticationFailure(request);
   if (authError) return authError;
   const rateError = await rateLimitFailure(request, "generate", 40, 60_000);
@@ -2145,14 +2152,14 @@ export async function POST(request: Request) {
   try {
     const localRequest = isLocalRequest(request);
     const hasBrowserCredential = typeof body.apiKey === "string" && body.apiKey.trim().length > 0;
-    config = resolveLlmConfig(body, { allowBrowserCredentials: localRequest || hasBrowserCredential, enforceProductionPolicy: isProductionRuntime() && !localRequest });
+    config = resolveLlmConfig(body, { allowBrowserCredentials: localRequest || hasBrowserCredential, enforceProductionPolicy: isHostedProductionRequest(request) });
     config.signal = request.signal;
   } catch (error) {
     return jsonResponse({ mode: "fallback", error: getLlmErrorMessage(error) });
   }
 
   if (!config.apiKey && !config.canCallWithoutKey) {
-    const hostedRuntime = isProductionRuntime() && !isLocalRequest(request);
+    const hostedRuntime = isHostedProductionRequest(request);
     return jsonResponse({ mode: hostedRuntime ? "fallback" : "local", model: config.model, provider: config.provider, error: hostedRuntime ? "当前请求没有可用的 API Key，请在页面填写当前用户的 API Key，未调用模型，未生成项目报告。" : "未配置 API Key，未调用模型，未生成项目报告。" });
   }
 
@@ -2162,11 +2169,14 @@ export async function POST(request: Request) {
   if (body.checkpoint !== undefined && !isJsonObject(body.checkpoint)) {
     return jsonResponse({ mode: "fallback", error: "checkpoint 必须是 JSON 对象。" }, { status: 400 });
   }
-  if (isProductionRuntime() && !isLocalRequest(request) && body.stage === undefined) {
+  if (isHostedProductionRequest(request) && body.stage === undefined) {
     return jsonResponse({ mode: "fallback", error: "生产环境必须使用可恢复的分批生成入口，请重新开始生成。" }, { status: 400 });
   }
   const generationId = typeof body.generationId === "string" ? body.generationId.trim() : "";
   const ownerId = getRequestOwnerId(request);
+  if (isHostedProductionRequest(request) && body.stage !== undefined && !generationId) {
+    return jsonResponse({ mode: "fallback", error: "生产环境的分批生成必须带有 generationId，才能保存和恢复检查点。" }, { status: 400 });
+  }
   const storedJob = generationId ? await getGenerationJob(generationId, ownerId) : null;
 
   if (body.stage !== undefined) {
@@ -2190,10 +2200,23 @@ export async function POST(request: Request) {
     if (storedJob && storedJob.idea !== idea) {
       return jsonResponse({ mode: "fallback", error: "generationId 已绑定到另一个项目想法，请重新开始生成。" }, { status: 409 });
     }
+    if (isHostedProductionRequest(request) && !storedJob && (expectedBatch !== 0 || Object.keys(checkpoint).length > 0)) {
+      return jsonResponse({ mode: "fallback", generationId, error: "新的生产任务必须从第一个批次开始，不能注入未经服务端校验的检查点。" }, { status: 409 });
+    }
     const allowFailedAuditRewind = stage === "audit" && storedJob?.status === "failed" && storedJob.nextBatch === totalPipelineBatches;
     if (storedJob && storedJob.nextBatch > expectedBatch && !allowFailedAuditRewind) return replayGenerationBatch(generationId, stage, documentIndex, storedJob);
     if (storedJob && storedJob.nextBatch < expectedBatch) {
       return jsonResponse({ mode: "error", generationId, retryable: true, error: `批次顺序无效，服务端正在等待第 ${storedJob.nextBatch + 1} 个批次。` }, { status: 409 });
+    }
+
+    if (isHostedProductionRequest(request)) {
+      const active = await findActiveGenerationJob(ownerId, generationId);
+      if (active.status === "unavailable") {
+        return jsonResponse({ mode: "fallback", generationId, error: "生成任务状态暂时不可用，为避免并发覆盖检查点，当前批次未启动。" }, { status: 503 });
+      }
+      if (active.job) {
+        return jsonResponse({ mode: "error", generationId, retryable: true, error: "当前用户已有另一个生成任务正在处理，请先完成或等待它结束。" }, { status: 409, headers: { "Retry-After": "30" } });
+      }
     }
 
     let claim: Extract<GenerationBatchClaim, { status: "claimed" }> | null = null;
@@ -2206,7 +2229,7 @@ export async function POST(request: Request) {
       if (claimed.status === "conflict") {
         return jsonResponse({ mode: "error", generationId, retryable: true, error: "生成任务状态已变化，请刷新检查点后再继续。" }, { status: 409 });
       }
-      if (claimed.status === "unavailable" && isProductionRuntime()) {
+      if (claimed.status === "unavailable" && isHostedProductionRequest(request)) {
         return jsonResponse({ mode: "fallback", generationId, error: "生成任务存储暂时不可用，为避免丢失检查点，当前批次未启动。" }, { status: 503 });
       }
       if (claimed.status === "claimed") claim = claimed;
@@ -2392,14 +2415,17 @@ export async function POST(request: Request) {
 }
 
 export async function GET(request: Request) {
+  const originError = crossOriginFailure(request);
+  if (originError) return originError;
   const authError = authenticationFailure(request);
   if (authError) return authError;
   const rateError = await rateLimitFailure(request, "generate-read", 120, 60_000);
   if (rateError) return rateError;
 
   const ownerId = getRequestOwnerId(request);
-  const runtime = isProductionRuntime() && !isLocalRequest(request) ? "hosted" : "local";
-  const runtimeStatus = { runtime, serverModelConfigured: hasServerLlmCredential() };
+  const runtime = isHostedProductionRequest(request) ? "hosted" : "local";
+  const serverModelConfigured = hasServerLlmCredential();
+  const runtimeStatus = { runtime, serverModelConfigured, serverModel: serverModelConfigured ? getServerLlmSummary() : null };
   if (!ownerId) return jsonResponse({ ...runtimeStatus, jobs: [], error: "当前环境未提供可用于恢复任务的用户身份。" });
 
   const generationId = new URL(request.url).searchParams.get("generationId")?.trim() ?? "";
@@ -2431,7 +2457,7 @@ export async function GET(request: Request) {
 
   const jobs = await listGenerationJobs(ownerId);
   if (!jobs) {
-    return jsonResponse({ ...runtimeStatus, mode: "fallback", jobs: [], error: "生成任务存储暂时不可用。" }, { status: isProductionRuntime() ? 503 : 200 });
+    return jsonResponse({ ...runtimeStatus, mode: "fallback", jobs: [], error: "生成任务存储暂时不可用。" }, { status: isHostedProductionRequest(request) ? 503 : 200 });
   }
   return jsonResponse({
     ...runtimeStatus,
@@ -2446,4 +2472,24 @@ export async function GET(request: Request) {
       updatedAt: job.updatedAt,
     })),
   });
+}
+
+export async function DELETE(request: Request) {
+  const originError = crossOriginFailure(request);
+  if (originError) return originError;
+  const authError = authenticationFailure(request);
+  if (authError) return authError;
+  const rateError = await rateLimitFailure(request, "generate-delete", 30, 60_000);
+  if (rateError) return rateError;
+
+  const generationId = new URL(request.url).searchParams.get("generationId")?.trim() ?? "";
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(generationId)) {
+    return jsonResponse({ error: "generationId 格式无效。" }, { status: 400 });
+  }
+  const ownerId = getRequestOwnerId(request);
+  if (!ownerId) return jsonResponse({ error: "当前环境未提供可用于删除任务的用户身份。" }, { status: 401 });
+  const result = await deleteGenerationJob(generationId, ownerId);
+  if (result === "unavailable") return jsonResponse({ error: "生成任务存储暂时不可用，未删除任务。" }, { status: 503 });
+  if (result === "not_found") return jsonResponse({ error: "找不到属于当前用户的生成任务。" }, { status: 404 });
+  return jsonResponse({ deleted: true, generationId });
 }

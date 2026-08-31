@@ -18,6 +18,7 @@ export type ResolvedLlmConfig = {
   endpoint: string;
   protocol: LlmProtocol;
   canCallWithoutKey: boolean;
+  credentialSource: "browser" | "server" | "none";
   signal?: AbortSignal;
 };
 
@@ -39,6 +40,13 @@ export function hasServerLlmCredential() {
   return Boolean(stringValue(process.env.OPENAI_API_KEY));
 }
 
+export function getServerLlmSummary() {
+  const model = stringValue(process.env.OPENAI_MODEL) || defaultModel;
+  const provider = inferProvider(model);
+  const baseUrl = stringValue(process.env.OPENAI_BASE_URL) || (provider === "OpenAI" ? defaultOpenAiResponsesUrl : defaultOpenAiChatUrl);
+  return { model, provider, baseUrl };
+}
+
 function inferProvider(model: string) {
   const normalized = model.toLowerCase();
   if (/deepseek/.test(normalized)) return "DeepSeek";
@@ -53,7 +61,7 @@ function inferProvider(model: string) {
 }
 
 function isLocalHost(hostname: string) {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "host.docker.internal";
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1" || hostname === "host.docker.internal";
 }
 
 function allowedLlmHosts() {
@@ -72,7 +80,9 @@ function allowedLlmHosts() {
 
 function isAllowedLlmHost(hostname: string) {
   const normalized = hostname.toLowerCase();
-  return allowedLlmHosts().some((allowed) => normalized === allowed || normalized.endsWith(`.${allowed}`));
+  // Do not allow arbitrary subdomains of a provider domain. A compromised or
+  // untrusted subdomain must not become a credential exfiltration endpoint.
+  return allowedLlmHosts().some((allowed) => normalized === allowed);
 }
 
 function buildEndpoint(rawBaseUrl: string, provider: string): { endpoint: URL; protocol: LlmProtocol } {
@@ -83,6 +93,9 @@ function buildEndpoint(rawBaseUrl: string, provider: string): { endpoint: URL; p
     throw new Error("接口地址不是有效的 URL。");
   }
 
+  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error("接口地址不能包含用户名、密码、查询参数或片段。");
+  }
   if (!/^https?:$/.test(endpoint.protocol)) {
     throw new Error("接口地址必须使用 HTTP 或 HTTPS。");
   }
@@ -108,13 +121,22 @@ function buildEndpoint(rawBaseUrl: string, provider: string): { endpoint: URL; p
 export function resolveLlmConfig(input: LlmConfigInput = {}, options: { allowBrowserCredentials?: boolean; enforceProductionPolicy?: boolean } = {}): ResolvedLlmConfig {
   const enforceProductionPolicy = options.enforceProductionPolicy ?? isProductionRuntime();
   const allowBrowserCredentials = options.allowBrowserCredentials ?? !enforceProductionPolicy;
-  if (enforceProductionPolicy && !allowBrowserCredentials && stringValue(input.apiKey)) {
+  const browserApiKey = stringValue(input.apiKey);
+  if (enforceProductionPolicy && !allowBrowserCredentials && browserApiKey) {
     throw new Error("生产环境不接受浏览器传入的 API Key，请改用服务端 OPENAI_API_KEY 配置。");
   }
-  const model = stringValue(input.model) || stringValue(process.env.OPENAI_MODEL) || defaultModel;
-  const provider = stringValue(input.provider) || inferProvider(model);
-  const apiKey = enforceProductionPolicy && !allowBrowserCredentials ? stringValue(process.env.OPENAI_API_KEY) : stringValue(input.apiKey) || stringValue(process.env.OPENAI_API_KEY);
-  const rawBaseUrl = stringValue(input.baseUrl) || stringValue(process.env.OPENAI_BASE_URL) || (provider === "OpenAI" ? defaultOpenAiResponsesUrl : defaultOpenAiChatUrl);
+  if (browserApiKey.length > 4_096) throw new Error("API Key 长度无效，请检查是否粘贴了额外内容。");
+
+  const serverApiKey = stringValue(process.env.OPENAI_API_KEY);
+  // When a request uses the server credential, ignore browser-controlled model
+  // and endpoint fields. Otherwise any signed-in user could spend the site's
+  // key on an expensive model or redirect it to a malicious allowed endpoint.
+  const useServerConfiguration = enforceProductionPolicy && !browserApiKey;
+  const model = (useServerConfiguration ? stringValue(process.env.OPENAI_MODEL) : stringValue(input.model)) || stringValue(process.env.OPENAI_MODEL) || defaultModel;
+  const provider = (useServerConfiguration ? "" : stringValue(input.provider)) || inferProvider(model);
+  const apiKey = browserApiKey || serverApiKey;
+  const rawBaseUrl = (useServerConfiguration ? stringValue(process.env.OPENAI_BASE_URL) : stringValue(input.baseUrl)) || stringValue(process.env.OPENAI_BASE_URL) || (provider === "OpenAI" ? defaultOpenAiResponsesUrl : defaultOpenAiChatUrl);
+  if (model.length > 200 || provider.length > 120 || rawBaseUrl.length > 2_048) throw new Error("模型配置长度无效，请检查模型名称、服务商或接口地址。");
   const { endpoint, protocol } = buildEndpoint(rawBaseUrl, provider);
 
   if (enforceProductionPolicy && !isAllowedLlmHost(endpoint.hostname)) {
@@ -129,6 +151,7 @@ export function resolveLlmConfig(input: LlmConfigInput = {}, options: { allowBro
     endpoint: endpoint.toString(),
     protocol,
     canCallWithoutKey: isLocalHost(endpoint.hostname),
+    credentialSource: browserApiKey ? "browser" : serverApiKey ? "server" : "none",
   };
 }
 
@@ -227,6 +250,29 @@ function buildRequest(config: ResolvedLlmConfig, prompt: string, testOnly: boole
   };
 }
 
+async function readResponseText(response: Response, maxBytes: number) {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = "";
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      totalBytes += chunk.value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel("response_too_large");
+        throw new Error(`模型接口响应过大，不能超过 ${Math.ceil(maxBytes / 1024 / 1024)} MB。`);
+      }
+      text += decoder.decode(chunk.value, { stream: true });
+    }
+    return text + decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 export function getLlmErrorMessage(error: unknown) {
   return error instanceof Error ? error.message : "模型接口请求失败。";
 }
@@ -234,6 +280,10 @@ export function getLlmErrorMessage(error: unknown) {
 export async function callLanguageModel(config: ResolvedLlmConfig, prompt: string, options: { testOnly?: boolean; maxTokens?: number; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<LlmCallResult> {
   if (!config.apiKey && !config.canCallWithoutKey) {
     throw new Error("没有可用的 API Key。");
+  }
+  const maxPromptBytes = options.testOnly ? 32 * 1024 : 6 * 1024 * 1024;
+  if (new TextEncoder().encode(prompt).byteLength > maxPromptBytes) {
+    throw new Error(`模型请求上下文过大，不能超过 ${Math.ceil(maxPromptBytes / 1024 / 1024)} MB，请减少项目输入或拆分文档。`);
   }
 
   const request = buildRequest(config, prompt, options.testOnly === true, options.maxTokens);
@@ -250,9 +300,10 @@ export async function callLanguageModel(config: ResolvedLlmConfig, prompt: strin
       method: "POST",
       headers: request.headers,
       body: request.body,
+      redirect: "error",
       signal: controller.signal,
     });
-    const rawText = await response.text();
+    const rawText = await readResponseText(response, options.testOnly ? 512 * 1024 : 4 * 1024 * 1024);
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
         throw new Error(`鉴权失败（HTTP ${response.status}），请检查 API Key。`);

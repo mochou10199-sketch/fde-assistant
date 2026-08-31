@@ -1,5 +1,5 @@
 import { callLanguageModel, getLlmErrorMessage, resolveLlmConfig, type LlmConfigInput } from "../../lib/llm";
-import { authenticationFailure, isJsonObject, isLocalRequest, isProductionRuntime, jsonResponse, MAX_ASK_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
+import { authenticationFailure, crossOriginFailure, isHostedProductionRequest, isJsonObject, isLocalRequest, jsonResponse, MAX_ASK_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
 
 type AskBody = LlmConfigInput & {
   question?: unknown;
@@ -7,6 +7,8 @@ type AskBody = LlmConfigInput & {
 };
 
 export async function POST(request: Request) {
+  const originError = crossOriginFailure(request);
+  if (originError) return originError;
   const authError = authenticationFailure(request);
   if (authError) return authError;
   const rateError = await rateLimitFailure(request, "ask", 30);
@@ -45,7 +47,7 @@ export async function POST(request: Request) {
   try {
     const localRequest = isLocalRequest(request);
     const hasBrowserCredential = typeof body.apiKey === "string" && body.apiKey.trim().length > 0;
-    config = resolveLlmConfig(body, { allowBrowserCredentials: localRequest || hasBrowserCredential, enforceProductionPolicy: isProductionRuntime() && !localRequest });
+    config = resolveLlmConfig(body, { allowBrowserCredentials: localRequest || hasBrowserCredential, enforceProductionPolicy: isHostedProductionRequest(request) });
   } catch (error) {
     return jsonResponse({
       result,
@@ -56,7 +58,7 @@ export async function POST(request: Request) {
   }
 
   if (!config.apiKey && !config.canCallWithoutKey) {
-    const hostedRequest = isProductionRuntime() && !isLocalRequest(request);
+    const hostedRequest = isHostedProductionRequest(request);
     return jsonResponse({
       result,
       assistantText: result.summary,

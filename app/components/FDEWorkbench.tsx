@@ -83,6 +83,27 @@ function removeStorageValue(storage: Storage, key: string) {
   }
 }
 
+async function waitForGenerationRetry(delayMs: number, signal: AbortSignal) {
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", abort);
+      resolve();
+    }, delayMs);
+    const abort = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      reject(new DOMException("生成请求已取消", "AbortError"));
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
 function getBrowserStorage(kind: "localStorage" | "sessionStorage") {
   try {
     return window[kind];
@@ -459,10 +480,15 @@ export function FDEWorkbench() {
       setServerRecoveryLoading(true);
       try {
         const listResponse = await fetch("/api/generate", { headers: { Accept: "application/json" } });
-        const listPayload = await listResponse.json().catch(() => ({})) as { jobs?: ServerGenerationSummary[]; runtime?: RuntimeSurface; serverModelConfigured?: boolean };
+        const listPayload = await listResponse.json().catch(() => ({})) as { jobs?: ServerGenerationSummary[]; runtime?: RuntimeSurface; serverModelConfigured?: boolean; serverModel?: { model?: string; provider?: string; baseUrl?: string } | null };
         if (!cancelled) {
           if (listPayload.runtime === "hosted" || listPayload.runtime === "local") setRuntimeSurface(listPayload.runtime);
           if (typeof listPayload.serverModelConfigured === "boolean") setServerModelConfigured(listPayload.serverModelConfigured);
+          if (listPayload.serverModelConfigured && listPayload.serverModel && typeof listPayload.serverModel.model === "string" && typeof listPayload.serverModel.provider === "string" && typeof listPayload.serverModel.baseUrl === "string") {
+            const serverDefaults: ModelConfig = { model: listPayload.serverModel.model, provider: listPayload.serverModel.provider, baseUrl: listPayload.serverModel.baseUrl, apiKey: "", configured: true };
+            setModelConfig((current) => current.configured ? current : serverDefaults);
+            setModelDraft((current) => current.model.trim() ? current : serverDefaults);
+          }
           if (listPayload.runtime === "hosted") {
             setModelMessage(listPayload.serverModelConfigured ? "生产站点支持每位用户使用自己的 API Key，也可以使用站点服务端默认密钥。" : "生产站点支持每位用户配置自己的模型和 API Key；当前尚未配置服务端默认密钥。");
           }
@@ -610,6 +636,13 @@ export function FDEWorkbench() {
     }
   }
 
+  function requestServerGenerationDeletion(generationId: string | null) {
+    if (!generationId) return;
+    void fetch(`/api/generate?generationId=${encodeURIComponent(generationId)}`, { method: "DELETE", headers: { Accept: "application/json" } }).then((response) => {
+      if (!response.ok && response.status !== 404 && !(response.status === 503 && runtimeSurface !== "hosted")) notify("本机结果已清除，但服务端任务未能删除，请稍后在任务列表中重试。");
+    }).catch(() => notify("本机结果已清除，但服务端任务未能删除，请检查网络后重试。"));
+  }
+
   function getEffectiveModelConfig() {
     const prepared = prepareModelConfig(modelDraft.model, modelDraft.provider, modelDraft.baseUrl);
     return {
@@ -717,8 +750,10 @@ export function FDEWorkbench() {
   }
 
   function clearModelConfig() {
-    window.localStorage.removeItem(modelConfigStorageKey);
-    window.sessionStorage.removeItem(modelSecretStorageKey);
+    const localStorage = getBrowserStorage("localStorage");
+    const sessionStorage = getBrowserStorage("sessionStorage");
+    if (localStorage) removeStorageValue(localStorage, modelConfigStorageKey);
+    if (sessionStorage) removeStorageValue(sessionStorage, modelSecretStorageKey);
     setModelConfig(emptyModelConfig);
     setModelDraft(emptyModelConfig);
     setModelTestStatus("idle");
@@ -753,7 +788,7 @@ export function FDEWorkbench() {
     const hasCheckpoint = startBatch > 0 && Object.keys(checkpoint).length > 0;
     const savedProject = readSavedProject();
     if (savedProject && savedProject.idea !== rawIdea) clearSavedProject();
-    if (!modelConfig.configured) {
+    if (!modelConfig.configured && !serverModelConfigured) {
       if (!hasCheckpoint) {
         setProject(emptyProject(rawIdea));
         setCompletedStageCount(0);
@@ -853,37 +888,62 @@ export function FDEWorkbench() {
         const batch = pipelineBatches[batchIndex];
         setGenerationStep(batch.phaseIndex);
         setGenerationMessage(`${batch.message}（批次 ${batchIndex + 1} / ${pipelineBatches.length}）`);
-        const response = await fetch("/api/generate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            idea: rawIdea,
-            model: modelConfig.model,
-            provider: modelConfig.provider,
-            baseUrl: modelConfig.baseUrl,
-            apiKey: modelConfig.apiKey,
-            stage: batch.stage,
-            generationId,
-            nextBatch: batchIndex + 1,
-            ...(batch.stage === "engineering-document" ? { documentIndex: batch.documentIndex } : {}),
-            ...(!serverCheckpointPersisted ? { checkpoint } : {}),
-          }),
-          signal: requestController.signal,
+        const requestBody = JSON.stringify({
+          idea: rawIdea,
+          model: modelConfig.model,
+          provider: modelConfig.provider,
+          baseUrl: modelConfig.baseUrl,
+          apiKey: modelConfig.apiKey,
+          stage: batch.stage,
+          generationId,
+          nextBatch: batchIndex + 1,
+          ...(batch.stage === "engineering-document" ? { documentIndex: batch.documentIndex } : {}),
+          ...(!serverCheckpointPersisted ? { checkpoint } : {}),
         });
-        const data = await response.json().catch(() => ({})) as {
+        let response: Response | null = null;
+        let data: {
           mode?: GenerationResponseMode;
           project?: Project;
           checkpoint?: Record<string, unknown>;
           model?: string;
           provider?: string;
           error?: string;
+          retryable?: boolean;
           stageLabel?: string;
           completedStageCount?: number;
           generationId?: string;
           checkpointPersisted?: boolean;
           issues?: GenerationIssue[];
           failureKind?: GenerationFailureKind;
-        };
+        } = {};
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const batchController = new AbortController();
+          const abortFromParent = () => batchController.abort();
+          requestController.signal.addEventListener("abort", abortFromParent, { once: true });
+          const timeout = window.setTimeout(() => batchController.abort(), 150_000);
+          try {
+            response = await fetch("/api/generate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: requestBody,
+              signal: batchController.signal,
+            });
+            data = await response.json().catch(() => ({})) as typeof data;
+          } catch (error) {
+            if (!requestController.signal.aborted && batchController.signal.aborted) throw new Error("当前批次请求超过 150 秒，已保留检查点，请稍后继续。");
+            throw error;
+          } finally {
+            window.clearTimeout(timeout);
+            requestController.signal.removeEventListener("abort", abortFromParent);
+          }
+          const retryableResponse = response.status === 429 || response.status === 503 || (response.status === 409 && data.retryable === true);
+          if (!retryableResponse || attempt === 2) break;
+          const retryAfterHeader = Number(response.headers.get("Retry-After"));
+          const retryAfter = Number.isFinite(retryAfterHeader) ? Math.max(1, Math.min(30, Math.ceil(retryAfterHeader))) : Math.min(30, 2 ** attempt * 2);
+          setGenerationMessage(`${data.error ?? "服务暂时繁忙"} 将在 ${retryAfter} 秒后自动重试当前批次（${attempt + 2}/3）。`);
+          await waitForGenerationRetry(retryAfter * 1000, requestController.signal);
+        }
+        if (!response) throw new Error("当前批次没有收到服务端响应。");
 
         if ((data.mode === "partial" || data.mode === "model") && data.checkpoint) {
           generationId = typeof data.generationId === "string" ? data.generationId : generationId;
@@ -949,6 +1009,7 @@ export function FDEWorkbench() {
   }
 
   function resetForNewGeneration() {
+    const previousGenerationId = generationIdRef.current;
     clearGenerationTimers();
     generationRequest.current?.abort();
     generationRequest.current = null;
@@ -956,6 +1017,7 @@ export function FDEWorkbench() {
     clearSavedProject();
     clearSavedDraft();
     generationIdRef.current = null;
+    requestServerGenerationDeletion(previousGenerationId);
     setProject(emptyProject(idea));
     setProjectStatus("idle");
     setGenerationStep(0);
@@ -977,6 +1039,7 @@ export function FDEWorkbench() {
   }
 
   function resetProject() {
+    const previousGenerationId = generationIdRef.current;
     clearGenerationTimers();
     generationRequest.current?.abort();
     generationRequest.current = null;
@@ -984,6 +1047,7 @@ export function FDEWorkbench() {
     clearSavedProject();
     clearSavedDraft();
     generationIdRef.current = null;
+    requestServerGenerationDeletion(previousGenerationId);
     setIdea("");
     setProject(emptyProject());
     setProjectStatus("idle");
@@ -1188,7 +1252,7 @@ function renderEmptyStage() {
 }
 
 function ErrorStage({ message, issues, hasCheckpoint, onReset }: { message: string; issues: GenerationIssue[]; hasCheckpoint: boolean; onReset: () => void }) {
-  return <div className="empty-stage error-stage"><span className="empty-stage-icon">!</span><h3>{hasCheckpoint ? "生成暂停，检查点已保留" : "没有生成项目包"}</h3><p>{message}</p>{issues.length > 0 ? <div className="error-issues"><strong>本批次校验详情</strong><ul>{issues.slice(0, 8).map((item) => { const path = "path" in item ? item.path : item.id; const detail = "message" in item ? item.message : item.detail; const remediation = "remediation" in item ? item.remediation : ""; return <li key={`${path}-${detail}`}><code>{path}</code>：{detail}{remediation ? <small>修订建议：{remediation}</small> : null}</li>; })}</ul></div> : null}<p className="data-boundary-note">{hasCheckpoint ? "已通过结构校验的批次仍保存在当前浏览器；修正模型输出后可以从失败批次继续，不会把部分结果冒充为完整项目包。" : "为避免展示虚假数据，模型调用失败、未配置或返回内容不合格时，系统会保持空状态。"}</p><div className="error-stage-actions"><button className="inline-cta" type="button" onClick={() => document.getElementById("idea-input")?.focus()}>{hasCheckpoint ? "检查输入或继续生成 ↗" : "返回修改输入 ↗"}</button><button className="inline-cta inline-cta-secondary" type="button" onClick={onReset} title="清除当前生成结果和检查点，保留输入内容并重新开始">重新输入重新生成 ↗</button></div></div>;
+  return <div className="empty-stage error-stage"><span className="empty-stage-icon">!</span><h3>{hasCheckpoint ? "生成暂停，检查点已保留" : "没有生成项目包"}</h3><p>{message}</p>{issues.length > 0 ? <div className="error-issues"><strong>本批次校验详情</strong><ul>{issues.slice(0, 8).map((item) => { const path = "path" in item && typeof item.path === "string" ? item.path : "id" in item && typeof item.id === "string" ? item.id : "未命名检查项"; const detail = "message" in item && typeof item.message === "string" ? item.message : "detail" in item && typeof item.detail === "string" ? item.detail : "校验未通过，但服务端没有返回详细原因。"; const remediation = "remediation" in item && typeof item.remediation === "string" ? item.remediation : ""; return <li key={`${path}-${detail}`}><code>{path}</code>：{detail}{remediation ? <small>修订建议：{remediation}</small> : null}</li>; })}</ul></div> : null}<p className="data-boundary-note">{hasCheckpoint ? "已通过结构校验的批次仍保存在当前浏览器；修正模型输出后可以从失败批次继续，不会把部分结果冒充为完整项目包。" : "为避免展示虚假数据，模型调用失败、未配置或返回内容不合格时，系统会保持空状态。"}</p><div className="error-stage-actions"><button className="inline-cta" type="button" onClick={() => document.getElementById("idea-input")?.focus()}>{hasCheckpoint ? "检查输入或继续生成 ↗" : "返回修改输入 ↗"}</button><button className="inline-cta inline-cta-secondary" type="button" onClick={onReset} title="清除当前生成结果和检查点，保留输入内容并重新开始">重新输入重新生成 ↗</button></div></div>;
 }
 
 function renderGeneratingStage(generationStep: number) {

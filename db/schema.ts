@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 export const generationJobs = sqliteTable("generation_jobs", {
   generationId: text("generation_id").notNull(),
@@ -19,6 +19,7 @@ export const generationJobs = sqliteTable("generation_jobs", {
 }, (table) => ({
   pk: primaryKey({ columns: [table.generationId] }),
   ownerUpdated: index("generation_jobs_owner_updated_idx").on(table.ownerId, table.updatedAt),
+  oneRunningPerOwner: uniqueIndex("generation_jobs_one_running_per_owner_idx").on(table.ownerId).where(sql`${table.status} = 'running'`),
 }));
 
 export const requestRateLimits = sqliteTable("request_rate_limits", {
