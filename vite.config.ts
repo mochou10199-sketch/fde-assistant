@@ -33,6 +33,11 @@ const devSecurityHeadersPlugin: Plugin = {
 
 // macOS Seatbelt blocks FSEvents, so Codex previews need polling for HMR.
 const isCodexSeatbeltSandbox = process.env.CODEX_SANDBOX === "seatbelt";
+// The Cloudflare Vite runtime uses workerd in development. That runtime can
+// reject a locally trusted CA chain, while vinext's Node runtime can use the
+// CA bundle selected by scripts/with-local-ca.mjs. Keep Cloudflare available
+// for deployment parity, but make the default local dev path reliable.
+const forceCloudflareDevRuntime = process.env.FDE_CLOUDFLARE_DEV?.trim().toLowerCase() === "true";
 
 const localBindingConfig = {
   main: "./worker/index.ts",
@@ -56,7 +61,7 @@ const localBindingConfig = {
     : [],
 };
 
-export default defineConfig(async () => {
+export default defineConfig(async ({ command }) => {
   // Keep Wrangler and Miniflare state project-local. These are non-secret tool
   // settings; application environment belongs in ignored `.env*` files.
   process.env.WRANGLER_WRITE_LOGS ??= "false";
@@ -64,7 +69,12 @@ export default defineConfig(async () => {
   process.env.MINIFLARE_REGISTRY_PATH ??= ".wrangler/registry";
 
   // Wrangler snapshots its log path while the Cloudflare plugin is imported.
-  const { cloudflare } = await import("@cloudflare/vite-plugin");
+  const cloudflarePlugin = command === "build" || forceCloudflareDevRuntime
+    ? (await import("@cloudflare/vite-plugin")).cloudflare({
+        viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
+        config: localBindingConfig,
+      })
+    : null;
 
   return {
     server: isCodexSeatbeltSandbox
@@ -74,10 +84,7 @@ export default defineConfig(async () => {
       devSecurityHeadersPlugin,
       vinext(),
       sites(),
-      cloudflare({
-        viteEnvironment: { name: "rsc", childEnvironments: ["ssr"] },
-        config: localBindingConfig,
-      }),
+      ...(cloudflarePlugin ? [cloudflarePlugin] : []),
     ],
   };
 });
