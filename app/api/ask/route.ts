@@ -54,7 +54,7 @@ export async function POST(request: Request) {
       assistantText: result.summary,
       mode: "fallback",
       error: getLlmErrorMessage(error),
-    });
+    }, { status: 400 });
   }
 
   if (!config.apiKey && !config.canCallWithoutKey) {

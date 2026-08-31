@@ -28,7 +28,10 @@ export async function probeModelConnection(
     signal,
   });
   const data = await response.json().catch(() => ({})) as Partial<ModelConnectionResult>;
-  const mode: ModelConnectionMode = data.mode === "model" || data.mode === "local" || data.mode === "fallback" ? data.mode : "fallback";
+  // Never trust a success-shaped JSON body from an unsuccessful HTTP response.
+  // A proxy, service worker, or intermediary can return a stale/malformed body;
+  // the preflight must fail closed before enabling project generation.
+  const mode: ModelConnectionMode = response.ok && (data.mode === "model" || data.mode === "local" || data.mode === "fallback") ? data.mode : "fallback";
 
   return {
     mode,

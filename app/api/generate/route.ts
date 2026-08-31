@@ -2163,7 +2163,7 @@ export async function POST(request: Request) {
     config = resolveLlmConfig(body, { allowBrowserCredentials: localRequest || hasBrowserCredential, enforceProductionPolicy: isHostedProductionRequest(request) });
     config.signal = request.signal;
   } catch (error) {
-    return jsonResponse({ mode: "fallback", error: getLlmErrorMessage(error) });
+    return jsonResponse({ mode: "fallback", error: getLlmErrorMessage(error) }, { status: 400 });
   }
 
   if (!config.apiKey && !config.canCallWithoutKey) {

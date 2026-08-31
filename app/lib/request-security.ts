@@ -86,14 +86,31 @@ export async function readJsonBody<T>(request: Request, maxBytes: number): Promi
     return { response: jsonResponse({ error: `请求体过大，不能超过 ${Math.ceil(maxBytes / 1024)} KB。` }, { status: 413 }) };
   }
 
-  let raw: string;
-  try {
-    raw = await request.text();
-  } catch {
-    return { response: jsonResponse({ error: "无法读取请求体，请重试。" }, { status: 400 }) };
-  }
-  if (new TextEncoder().encode(raw).byteLength > maxBytes) {
-    return { response: jsonResponse({ error: `请求体过大，不能超过 ${Math.ceil(maxBytes / 1024)} KB。` }, { status: 413 }) };
+  let raw = "";
+  if (request.body) {
+    const reader = request.body.getReader();
+    const decoder = new TextDecoder();
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        totalBytes += chunk.value.byteLength;
+        // Do not call request.text() here: that would buffer an attacker-sized
+        // body before applying the limit. Stop consuming as soon as the hard
+        // byte budget is crossed, then release the stream.
+        if (totalBytes > maxBytes) {
+          await reader.cancel("request_too_large").catch(() => undefined);
+          return { response: jsonResponse({ error: `请求体过大，不能超过 ${Math.ceil(maxBytes / 1024)} KB。` }, { status: 413 }) };
+        }
+        raw += decoder.decode(chunk.value, { stream: true });
+      }
+      raw += decoder.decode();
+    } catch {
+      return { response: jsonResponse({ error: "无法读取请求体，请重试。" }, { status: 400 }) };
+    } finally {
+      reader.releaseLock();
+    }
   }
 
   try {

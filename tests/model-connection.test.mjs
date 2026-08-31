@@ -48,8 +48,11 @@ test("preflight fails closed for malformed or unsuccessful responses", async () 
   const { probeModelConnection } = await loadModelConnectionModule();
   const malformed = await probeModelConnection(config, new AbortController().signal, async () => new Response("not-json", { status: 200 }));
   const unavailable = await probeModelConnection(config, new AbortController().signal, async () => new Response("", { status: 503 }));
+  const spoofedSuccess = await probeModelConnection(config, new AbortController().signal, async () => Response.json({ mode: "model", model: config.model, provider: config.provider }, { status: 502 }));
 
   assert.equal(malformed.mode, "fallback");
   assert.equal(unavailable.mode, "fallback");
+  assert.equal(spoofedSuccess.mode, "fallback");
+  assert.match(spoofedSuccess.error, /HTTP 502/);
   assert.match(unavailable.error, /HTTP 503/);
 });

@@ -3,6 +3,14 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
 
+async function loadRequestSecurityModule() {
+  const source = await readFile(new URL("../app/lib/request-security.ts", import.meta.url), "utf8");
+  const output = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return import(`data:text/javascript;base64,${Buffer.from(output).toString("base64")}`);
+}
+
 async function loadLlmModule() {
   const source = await readFile(new URL("../app/lib/llm.ts", import.meta.url), "utf8");
   const standalone = source.replace(
@@ -51,4 +59,36 @@ test("production server credentials cannot be redirected by browser model fields
     if (previous.baseUrl === undefined) delete process.env.OPENAI_BASE_URL;
     else process.env.OPENAI_BASE_URL = previous.baseUrl;
   }
+});
+
+test("request body limits stop consuming a stream as soon as the byte budget is crossed", async () => {
+  const { readJsonBody } = await loadRequestSecurityModule();
+  const maxBytes = 16;
+  let deliveredAfterLimit = false;
+  let pullCount = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      pullCount += 1;
+      if (pullCount === 1) {
+        controller.enqueue(new TextEncoder().encode('{"ok":'));
+      } else if (pullCount === 2) {
+        controller.enqueue(new Uint8Array(maxBytes));
+      } else {
+        deliveredAfterLimit = true;
+        controller.enqueue(new TextEncoder().encode("true}"));
+        controller.close();
+      }
+    },
+  });
+  const request = new Request("http://localhost/api/ask", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body,
+    // Required by Node's Request implementation for a streaming body.
+    duplex: "half",
+  });
+  const parsed = await readJsonBody(request, maxBytes);
+  assert.ok("response" in parsed);
+  assert.equal(parsed.response.status, 413);
+  assert.equal(deliveredAfterLimit, false);
 });

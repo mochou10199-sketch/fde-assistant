@@ -248,6 +248,22 @@ test("returns explicit local mode without credentials", async () => {
   }
 });
 
+test("returns a client error for invalid model configuration", async () => {
+  const invalidConfig = {
+    idea: "做一个帮助小团队管理客户跟进的工具",
+    model: "test-model",
+    provider: "OpenAI 兼容接口",
+    baseUrl: "https://example.com/v1/chat/completions?unexpected=query",
+    apiKey: "test-key",
+  };
+
+  for (const path of ["/api/ask", "/api/generate"]) {
+    const response = await callApi(path, path === "/api/ask" ? { ...invalidConfig, question: "测试", testOnly: true } : invalidConfig);
+    assert.equal(response.status, 400, `${path} should reject invalid model configuration`);
+    assert.match((await response.json()).error, /查询参数|配置/);
+  }
+});
+
 test("rejects null and array request bodies with a client error", async () => {
   for (const path of ["/api/ask", "/api/generate"]) {
     const response = await callApi(path, null);
