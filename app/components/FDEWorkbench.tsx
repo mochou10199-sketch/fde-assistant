@@ -60,7 +60,7 @@ const savedDraftStorageKey = "fde-assistant-project-draft-v1";
 const savedProjectMaxAgeMs = 30 * 24 * 60 * 60 * 1000;
 const savedProjectMaxBytes = 4 * 1024 * 1024;
 const savedModelConfigMaxBytes = 64 * 1024;
-const modelApiKeyMaxBytes = 16 * 1024;
+const modelApiKeyMaxLength = 4_096;
 
 type ValidationIssue = { path: string; code: string; message: string };
 type ReadinessIssue = { id: string; label: string; detail: string; evidence: string; remediation: string };
@@ -401,7 +401,7 @@ function readSavedModelConfig(): ModelConfig | null {
   const candidates: Array<{ config: ModelConfig; savedAt: number }> = [];
   const modelSecretStorage = getBrowserStorage("sessionStorage");
   const rawSecret = modelSecretStorage ? readStorageValue(modelSecretStorage, modelSecretStorageKey) : null;
-  const apiKey = rawSecret && rawSecret.length <= modelApiKeyMaxBytes ? rawSecret : "";
+  const apiKey = rawSecret && rawSecret.length <= modelApiKeyMaxLength ? rawSecret : "";
   if (rawSecret && !apiKey && modelSecretStorage) removeStorageValue(modelSecretStorage, modelSecretStorageKey);
 
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
