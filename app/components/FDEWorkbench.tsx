@@ -59,6 +59,8 @@ const savedProjectStorageKey = "fde-assistant-project-v1";
 const savedDraftStorageKey = "fde-assistant-project-draft-v1";
 const savedProjectMaxAgeMs = 30 * 24 * 60 * 60 * 1000;
 const savedProjectMaxBytes = 4 * 1024 * 1024;
+const savedModelConfigMaxBytes = 64 * 1024;
+const modelApiKeyMaxBytes = 16 * 1024;
 
 type ValidationIssue = { path: string; code: string; message: string };
 type ReadinessIssue = { id: string; label: string; detail: string; evidence: string; remediation: string };
@@ -137,6 +139,10 @@ function isStoredTimestampRecent(timestamp: number) {
   return Number.isFinite(age) && age >= 0 && age <= savedProjectMaxAgeMs;
 }
 
+function modelConfigTimestamp() {
+  return Date.now();
+}
+
 function readSavedGeneration() {
   const sources: Array<[Storage, string]> = [];
   const localStorage = getBrowserStorage("localStorage");
@@ -166,6 +172,7 @@ function readSavedGeneration() {
 
 function saveGenerationCheckpoint(saved: SavedGeneration) {
   const serialized = JSON.stringify(saved);
+  if (!isStoredJsonWithinLimit(serialized)) return false;
   let savedSuccessfully = false;
   for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
     if (!storage) continue;
@@ -323,6 +330,8 @@ type ModelConfig = {
   configured: boolean;
 };
 
+type StoredModelConfig = Partial<ModelConfig> & { savedAt?: number };
+
 const emptyModelConfig: ModelConfig = {
   model: "",
   provider: "",
@@ -386,6 +395,40 @@ function prepareModelConfig(model: string, provider = "", baseUrl = "") {
   const normalizedProvider = provider.trim() || inferred.provider;
   const normalizedBaseUrl = baseUrl.trim().replace("https://api.deepseek.com/v1/chat/completions", "https://api.deepseek.com/chat/completions") || inferred.baseUrl;
   return { model: normalizedModel, provider: normalizedProvider, baseUrl: normalizedBaseUrl, migrated: normalizedModel !== model.trim() || normalizedBaseUrl !== baseUrl.trim() };
+}
+
+function readSavedModelConfig(): ModelConfig | null {
+  const candidates: Array<{ config: ModelConfig; savedAt: number }> = [];
+  const modelSecretStorage = getBrowserStorage("sessionStorage");
+  const rawSecret = modelSecretStorage ? readStorageValue(modelSecretStorage, modelSecretStorageKey) : null;
+  const apiKey = rawSecret && rawSecret.length <= modelApiKeyMaxBytes ? rawSecret : "";
+  if (rawSecret && !apiKey && modelSecretStorage) removeStorageValue(modelSecretStorage, modelSecretStorageKey);
+
+  for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
+    if (!storage) continue;
+    const raw = readStorageValue(storage, modelConfigStorageKey);
+    if (!raw) continue;
+    if (!isStoredJsonWithinLimit(raw) || raw.length > savedModelConfigMaxBytes) {
+      removeStorageValue(storage, modelConfigStorageKey);
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(raw) as StoredModelConfig;
+      if (!parsed || typeof parsed.model !== "string" || !parsed.model.trim()) {
+        removeStorageValue(storage, modelConfigStorageKey);
+        continue;
+      }
+      const prepared = prepareModelConfig(parsed.model, typeof parsed.provider === "string" ? parsed.provider : "", typeof parsed.baseUrl === "string" ? parsed.baseUrl : "");
+      candidates.push({
+        config: { model: prepared.model, provider: prepared.provider, baseUrl: prepared.baseUrl, apiKey, configured: parsed.configured !== false },
+        savedAt: typeof parsed.savedAt === "number" && Number.isFinite(parsed.savedAt) ? parsed.savedAt : 0,
+      });
+    } catch {
+      removeStorageValue(storage, modelConfigStorageKey);
+    }
+  }
+
+  return candidates.sort((left, right) => right.savedAt - left.savedAt)[0]?.config ?? null;
 }
 
 function emptyProject(rawIdea = ""): Project {
@@ -479,22 +522,23 @@ export function FDEWorkbench() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
-        const saved = window.localStorage.getItem(modelConfigStorageKey);
-        if (!saved) return;
-        const parsed = JSON.parse(saved) as Partial<ModelConfig>;
-        if (typeof parsed.model !== "string" || !parsed.model.trim()) return;
-        const prepared = prepareModelConfig(parsed.model, typeof parsed.provider === "string" ? parsed.provider : "", typeof parsed.baseUrl === "string" ? parsed.baseUrl : "");
-        const restored: ModelConfig = {
-          model: prepared.model,
-          provider: prepared.provider,
-          baseUrl: prepared.baseUrl,
-          apiKey: window.sessionStorage.getItem(modelSecretStorageKey) ?? "",
-          configured: parsed.configured !== false,
-        };
-        setModelConfig(restored);
-        setModelDraft(restored);
+        const restored = readSavedModelConfig();
+        if (!restored) return;
+        const prepared = prepareModelConfig(restored.model, restored.provider, restored.baseUrl);
+        const normalizedRestored: ModelConfig = { ...restored, model: prepared.model, provider: prepared.provider, baseUrl: prepared.baseUrl };
+        setModelConfig(normalizedRestored);
+        setModelDraft(normalizedRestored);
         if (prepared.migrated) {
-          window.localStorage.setItem(modelConfigStorageKey, JSON.stringify({ ...prepared, migrated: undefined, configured: true }));
+          const migratedConfig = JSON.stringify({ ...prepared, migrated: undefined, configured: true, savedAt: modelConfigTimestamp() });
+          for (const storage of [getBrowserStorage("localStorage"), getBrowserStorage("sessionStorage")]) {
+            if (!storage) continue;
+            try {
+              storage.setItem(modelConfigStorageKey, migratedConfig);
+              break;
+            } catch {
+              // Try the other browser storage location.
+            }
+          }
           setModelMessage(`已将旧模型配置更新为 ${prepared.model}，请重新测试连接。`);
         }
       } catch {
@@ -808,17 +852,21 @@ export function FDEWorkbench() {
     const sessionStorage = getBrowserStorage("sessionStorage");
     let configPersisted = false;
     let secretPersisted = !nextConfig.apiKey;
-    if (localStorage) {
+    const serializedConfig = JSON.stringify({
+      model: nextConfig.model,
+      provider: nextConfig.provider,
+      baseUrl: nextConfig.baseUrl,
+      configured: true,
+      savedAt: modelConfigTimestamp(),
+    });
+    for (const storage of [localStorage, sessionStorage]) {
+      if (!storage) continue;
       try {
-        localStorage.setItem(modelConfigStorageKey, JSON.stringify({
-          model: nextConfig.model,
-          provider: nextConfig.provider,
-          baseUrl: nextConfig.baseUrl,
-          configured: true,
-        }));
+        storage.setItem(modelConfigStorageKey, serializedConfig);
         configPersisted = true;
+        break;
       } catch {
-        // The active page still uses the new config; report the persistence failure below.
+        // The active page still uses the new config; try the other storage below.
       }
     }
     if (sessionStorage) {
