@@ -578,12 +578,14 @@ export function FDEWorkbench() {
 
   useEffect(() => {
     if (!isProjectReady || !project.provenance || !project.readiness) return;
-    saveProjectSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined, projectStatus === "draft");
+    const saved = saveProjectSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined, projectStatus === "draft");
+    if (!saved) setGenerationMessage("本机未能保存最新项目状态；当前页面结果仍可导出，请检查浏览器存储权限。生成检查点（如有）不会因此被清除。");
   }, [confirmedStages, idea, isProjectReady, project, projectStatus]);
 
   useEffect(() => {
     if (projectStatus !== "draft" || !project.provenance || project.readiness) return;
-    saveDraftSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined);
+    const saved = saveDraftSnapshot(idea, project, confirmedStages, generationIdRef.current ?? undefined);
+    if (!saved) setGenerationMessage("本机未能保存当前草稿；当前页面结果仍可继续编辑，请检查浏览器存储权限后再刷新。");
   }, [confirmedStages, idea, project, projectStatus]);
 
   useEffect(() => () => {
@@ -621,7 +623,7 @@ export function FDEWorkbench() {
       generationIdRef.current = detail.generationId;
       if (detail.status === "succeeded" && isRestorableProject(detail.project)) {
         clearSavedDraft();
-        saveProjectSnapshot(detail.idea, detail.project, [], detail.generationId, false);
+        const savedProject = saveProjectSnapshot(detail.idea, detail.project, [], detail.generationId, false);
         setIdea(detail.idea);
         setProject(detail.project);
         setProjectStatus("ready");
@@ -630,9 +632,11 @@ export function FDEWorkbench() {
         setCompletedStageCount(generationPhases.length);
         setGenerationMode("model");
         setCanResumeGeneration(false);
-        setGenerationMessage(`已恢复服务端项目“${detail.project.title}”，请从需求拆解开始按顺序确认。`);
+        setGenerationMessage(savedProject
+          ? `已恢复服务端项目“${detail.project.title}”，请从需求拆解开始按顺序确认。`
+          : `已恢复服务端项目“${detail.project.title}”，但浏览器无法保存本机副本；服务端结果仍保留，请先导出或检查浏览器存储权限。`);
         setServerRecoveryJobs([]);
-        notify("已恢复服务端项目。");
+        notify(savedProject ? "已恢复服务端项目。" : "已恢复服务端项目，但本机副本保存失败。");
         return;
       }
       if (!isRecord(detail.checkpoint)) {
@@ -645,7 +649,7 @@ export function FDEWorkbench() {
         notify("服务端检查点已完成或位置无效，请选择已完成项目恢复。");
         return;
       }
-      saveGenerationCheckpoint(saved);
+      const checkpointSaved = saveGenerationCheckpoint(saved);
       setIdea(saved.idea);
       setProject(emptyProject(saved.idea));
       setGenerationStep(pipelineBatches[batchIndex]?.phaseIndex ?? 0);
@@ -655,7 +659,10 @@ export function FDEWorkbench() {
       setGenerationMessage(`已恢复 ${saved.model} 的服务端检查点，前 ${batchIndex} 个批次已保存；点击生成后从失败位置继续。`);
       setCanResumeGeneration(true);
       setServerRecoveryJobs([]);
-      notify("已恢复服务端检查点。");
+      if (!checkpointSaved) {
+        setGenerationMessage(`浏览器无法保存 ${saved.model} 的本机检查点；服务端仍保留前 ${batchIndex} 个批次，点击继续时会直接从服务端恢复，请勿更换项目想法。`);
+      }
+      notify(checkpointSaved ? "已恢复服务端检查点。" : "已恢复服务端检查点；本机存储失败，将使用服务端记录继续。");
     } catch {
       notify("服务端任务恢复失败，请检查网络后重试。");
     } finally {
@@ -810,7 +817,7 @@ export function FDEWorkbench() {
     }
     let checkpoint: Record<string, unknown> = {};
     let startBatch = 0;
-    let generationId = createGenerationId();
+    let generationId = canResumeGeneration && generationIdRef.current ? generationIdRef.current : createGenerationId();
     let serverCheckpointPersisted = false;
     try {
       const saved = readSavedGeneration();
