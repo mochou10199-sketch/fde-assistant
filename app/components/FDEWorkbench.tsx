@@ -408,6 +408,7 @@ export function FDEWorkbench() {
   const [serverRecoveryLoading, setServerRecoveryLoading] = useState(false);
   const [runtimeSurface, setRuntimeSurface] = useState<RuntimeSurface>("unknown");
   const [serverModelConfigured, setServerModelConfigured] = useState(false);
+  const [serverModelDefaults, setServerModelDefaults] = useState<ModelConfig | null>(null);
   const generationTimers = useRef<number[]>([]);
   const generationRequest = useRef<AbortController | null>(null);
   const generationIdRef = useRef<string | null>(null);
@@ -487,8 +488,12 @@ export function FDEWorkbench() {
           if (typeof listPayload.serverModelConfigured === "boolean") setServerModelConfigured(listPayload.serverModelConfigured);
           if (listPayload.serverModelConfigured && listPayload.serverModel && typeof listPayload.serverModel.model === "string" && typeof listPayload.serverModel.provider === "string" && typeof listPayload.serverModel.baseUrl === "string") {
             const serverDefaults: ModelConfig = { model: listPayload.serverModel.model, provider: listPayload.serverModel.provider, baseUrl: listPayload.serverModel.baseUrl, apiKey: "", configured: true };
-            setModelConfig((current) => current.configured ? current : serverDefaults);
-            setModelDraft((current) => current.model.trim() ? current : serverDefaults);
+            setServerModelDefaults(serverDefaults);
+            // The server intentionally ignores browser model fields when it
+            // uses the server credential. Keep the visible configuration in
+            // sync unless this browser has supplied a per-user API Key.
+            setModelConfig((current) => current.apiKey ? current : serverDefaults);
+            setModelDraft((current) => current.apiKey ? current : serverDefaults);
           }
           if (listPayload.runtime === "hosted") {
             setModelMessage(listPayload.serverModelConfigured ? "生产站点支持每位用户使用自己的 API Key，也可以使用站点服务端默认密钥。" : "生产站点支持每位用户配置自己的模型和 API Key；当前尚未配置服务端默认密钥。");
@@ -653,6 +658,9 @@ export function FDEWorkbench() {
   }
 
   function getEffectiveModelConfig() {
+    if (isHostedEnvironment && serverModelConfigured && !modelDraft.apiKey && serverModelDefaults) {
+      return { ...serverModelDefaults, apiKey: "" };
+    }
     const prepared = prepareModelConfig(modelDraft.model, modelDraft.provider, modelDraft.baseUrl);
     return {
       model: prepared.model,
@@ -750,7 +758,8 @@ export function FDEWorkbench() {
       setModelMessage("浏览器存储不可用，本次配置只保存在当前页面。");
     }
 
-    setModelConfig(nextConfig);
+    const effectiveConfig = isHostedEnvironment && serverModelConfigured && !nextConfig.apiKey && serverModelDefaults ? serverModelDefaults : nextConfig;
+    setModelConfig(effectiveConfig);
     setModelDraft(nextConfig);
     setModelTestStatus("idle");
     setModelTestMessage("");
@@ -763,8 +772,9 @@ export function FDEWorkbench() {
     const sessionStorage = getBrowserStorage("sessionStorage");
     if (localStorage) removeStorageValue(localStorage, modelConfigStorageKey);
     if (sessionStorage) removeStorageValue(sessionStorage, modelSecretStorageKey);
-    setModelConfig(emptyModelConfig);
-    setModelDraft(emptyModelConfig);
+    const fallbackConfig = isHostedEnvironment && serverModelConfigured && serverModelDefaults ? serverModelDefaults : emptyModelConfig;
+    setModelConfig(fallbackConfig);
+    setModelDraft(fallbackConfig);
     setModelTestStatus("idle");
     setModelTestMessage("");
     setModelMessage("已清除模型配置；未配置真实模型时不会生成项目报告。");
@@ -783,7 +793,7 @@ export function FDEWorkbench() {
     let serverCheckpointPersisted = false;
     try {
       const saved = readSavedGeneration();
-      if (saved && saved.idea === rawIdea && saved.model === modelConfig.model && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") {
+      if (saved && saved.idea === rawIdea && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") {
         checkpoint = saved.checkpoint;
         startBatch = resumeBatchIndex(saved);
         generationId = saved.generationId && /^[A-Za-z0-9_-]{8,128}$/.test(saved.generationId) ? saved.generationId : generationId;

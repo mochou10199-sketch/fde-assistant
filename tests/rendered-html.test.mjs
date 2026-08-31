@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 
 async function render() {
@@ -159,6 +160,9 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /每位用户可单独配置/);
   assert.match(component, /需输入模型密钥/);
   assert.match(component, /当前用户的 API Key/);
+  assert.match(component, /setServerModelDefaults\(serverDefaults\)/);
+  assert.match(component, /setModelConfig\(\(current\) => current\.apiKey \? current : serverDefaults\)/);
+  assert.doesNotMatch(component, /saved\.idea === rawIdea && saved\.model === modelConfig\.model/);
   assert.doesNotMatch(component, /disabled=\{isHostedEnvironment\}/);
   const effectiveModelConfigSource = component.slice(component.indexOf("function getEffectiveModelConfig"), component.indexOf("function describeModelConnection"));
   assert.match(effectiveModelConfigSource, /apiKey: modelDraft\.apiKey/);
@@ -292,4 +296,37 @@ test("requires authenticated identity on non-local requests by default", async (
     if (previousAuth === undefined) delete process.env.FDE_AUTH_REQUIRED;
     else process.env.FDE_AUTH_REQUIRED = previousAuth;
   }
+});
+
+test("D1 migrations enforce one running job per owner and release leases safely", async () => {
+  const db = new DatabaseSync(":memory:");
+  const migrationFiles = [
+    "0000_quick_jack_murdock.sql",
+    "0001_nice_harry_osborn.sql",
+    "0002_bright_sleeper.sql",
+    "0003_lethal_morbius.sql",
+    "0004_lying_freak.sql",
+    "0005_loving_hairball.sql",
+  ];
+  for (const migrationFile of migrationFiles) {
+    const sql = await readFile(new URL(`../drizzle/${migrationFile}`, import.meta.url), "utf8");
+    for (const statement of sql.split("--> statement-breakpoint").map((value) => value.trim()).filter(Boolean)) db.exec(statement);
+  }
+
+  const insert = db.prepare("INSERT INTO generation_jobs (generation_id, owner_id, idea, model, next_batch, checkpoint_json, status) VALUES (?, ?, ?, ?, 0, '{}', 'running')");
+  insert.run("job-a", "owner-1", "idea", "model");
+  assert.throws(() => insert.run("job-b", "owner-1", "idea", "model"), /UNIQUE|constraint/i);
+
+  const claim = db.prepare("UPDATE generation_jobs SET active_batch = 0, active_token = 'token-a', active_started_at = CURRENT_TIMESTAMP WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))").run();
+  assert.equal(claim.changes, 1);
+  const release = db.prepare("UPDATE generation_jobs SET status = 'failed', error_text = 'temporary failure', active_batch = NULL, active_token = NULL, active_started_at = NULL WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND active_batch = 0 AND active_token = 'token-a'").run();
+  assert.equal(release.changes, 1);
+  assert.deepEqual({ ...db.prepare("SELECT status, active_batch, active_token, error_text FROM generation_jobs WHERE generation_id = 'job-a'").get() }, {
+    status: "failed",
+    active_batch: null,
+    active_token: null,
+    error_text: "temporary failure",
+  });
+  const retry = db.prepare("UPDATE generation_jobs SET active_batch = 0, active_token = 'token-b', active_started_at = CURRENT_TIMESTAMP, status = 'running' WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))").run();
+  assert.equal(retry.changes, 1);
 });
