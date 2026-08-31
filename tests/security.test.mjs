@@ -75,12 +75,12 @@ test("server model summaries never expose URL credentials or query tokens", asyn
   try {
     const { getServerLlmSummary } = await loadLlmModule();
     const summary = getServerLlmSummary();
-    assert.equal(summary.baseUrl, "https://provider.example/v1/chat/completions");
+    assert.equal(summary.baseUrl, "https://provider.example");
     assert.doesNotMatch(summary.baseUrl, /query-secret/);
 
     process.env.OPENAI_BASE_URL = "https://user:password@provider.example/v1/chat/completions";
     const userInfoSummary = getServerLlmSummary();
-    assert.equal(userInfoSummary.baseUrl, "https://provider.example/v1/chat/completions");
+    assert.equal(userInfoSummary.baseUrl, "https://provider.example");
     assert.doesNotMatch(userInfoSummary.baseUrl, /user|password/);
   } finally {
     if (previous.runtime === undefined) delete process.env.FDE_RUNTIME;

@@ -53,8 +53,9 @@ function publicLlmBaseUrl(rawBaseUrl: string) {
     const endpoint = new URL(rawBaseUrl);
     if (!/^https?:$/.test(endpoint.protocol)) return "";
     // The server summary is sent to the browser. Never expose userinfo,
-    // query parameters or fragments that could contain a provider token.
-    return `${endpoint.origin}${endpoint.pathname}`;
+    // path segments, query parameters or fragments that could contain a
+    // provider token; the private endpoint remains server-side.
+    return endpoint.origin;
   } catch {
     return "";
   }
