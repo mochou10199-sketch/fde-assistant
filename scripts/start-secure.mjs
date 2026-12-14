@@ -51,6 +51,11 @@ function parsePort(value, fallback) {
   return port;
 }
 
+function isLoopbackAddress(address) {
+  const normalized = String(address ?? "").replace(/^::ffff:/, "");
+  return normalized === "127.0.0.1" || normalized === "::1";
+}
+
 function freePort() {
   return new Promise((resolve, reject) => {
     const probe = createTcpServer();
@@ -106,7 +111,7 @@ async function waitForUpstream(port, child) {
 }
 
 const externalPort = parsePort(readOption(["--port", "-p"], process.env.PORT ?? "3000"), 3000);
-const externalHost = readOption(["--hostname", "-H"], "0.0.0.0");
+const externalHost = readOption(["--hostname", "-H"], "127.0.0.1");
 const upstreamPort = await freePort();
 const childArgs = [
   vinextCli,
@@ -119,7 +124,7 @@ const childArgs = [
 ];
 const child = spawn(process.execPath, childArgs, {
   cwd: projectRoot,
-  env: { ...process.env, PORT: String(upstreamPort) },
+  env: { ...process.env, PORT: String(upstreamPort), FDE_TRUSTED_PROXY: "true" },
   stdio: "inherit",
 });
 
@@ -159,12 +164,46 @@ try {
 
 proxyServer = createServer((request, response) => {
   setSecurityHeaders(response, request);
+  const localClient = isLoopbackAddress(request.socket.remoteAddress);
+  const forwardedHeaders = {
+    ...request.headers,
+    host: `127.0.0.1:${upstreamPort}`,
+    // vinext reconstructs Request.url from Host. Preserve the client-facing
+    // host in a proxy-private header so production security checks do not
+    // mistake every forwarded request for localhost.
+    "x-fde-original-host": request.headers.host ?? "",
+    // Host is client-controlled, so local mode also requires proof that the
+    // TCP peer connected through the loopback interface. This prevents a
+    // public listener from accepting `Host: localhost` as local access.
+    "x-fde-local-client": localClient ? "true" : "false",
+  };
+  [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+  ].forEach((headerName) => { delete forwardedHeaders[headerName]; });
+  if (!localClient) {
+    // This Node entry point is not an identity gateway. Do not forward
+    // client-supplied ChatGPT identity headers from a public listener, where
+    // they would otherwise be indistinguishable from dispatcher headers.
+    [
+      "oai-authenticated-user-id",
+      "oai-authenticated-user-email",
+      "oai-authenticated-user-full-name",
+      "oai-authenticated-user-full-name-encoding",
+    ].forEach((headerName) => { delete forwardedHeaders[headerName]; });
+  }
   const upstream = requestHttp({
     hostname: "127.0.0.1",
     port: upstreamPort,
     method: request.method,
     path: request.url,
-    headers: { ...request.headers, host: `127.0.0.1:${upstreamPort}` },
+    headers: forwardedHeaders,
   }, (upstreamResponse) => {
     const responseHeaders = withSecurityHeaders(upstreamResponse.headers, request);
     response.writeHead(upstreamResponse.statusCode ?? 502, responseHeaders);

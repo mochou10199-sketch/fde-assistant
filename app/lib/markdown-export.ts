@@ -1,3 +1,6 @@
+import { createDeliveryFiles } from "./delivery-files";
+import { projectDeliveryBlockers } from "./delivery-review";
+import { createEngineeringArtifacts } from "./engineering-artifacts";
 import type { Project } from "./project-types";
 
 export type MarkdownFile = {
@@ -293,7 +296,7 @@ function renderEngineering(project: Project) {
       : "尚未完成开发准入审查；本项目不能被标记为可开发。")
     + subsection("1. 正式文档注册表", table(
       ["编号", "文档", "类型", "版本", "状态", "单独文件"],
-      engineering.documents.map((doc) => [doc.id, doc.title, doc.type, doc.version, doc.status === "draft" ? "草案" : "待确认", `../engineering/${doc.id}-${slug(doc.title, "document")}.md`]),
+      engineering.documents.map((doc) => [doc.id, doc.title, doc.type, doc.version, doc.status === "draft" ? "草案" : "待确认", `../engineering/${safePathSegment(doc.id, "document")}-${slug(doc.title, "document")}.md`]),
     ))
     + subsection("2. 建议项目目录", list(engineering.directory))
     + subsection("3. 架构决策记录", table(
@@ -581,6 +584,7 @@ function renderIndex(project: Project, files: readonly MarkdownFile[]) {
   const engineeringFiles = files.filter((file) => file.path.startsWith("engineering/")).sort((a, b) => a.path.localeCompare(b.path));
   return documentHeader(project, "FDE 项目 Markdown 工程文档包", "INDEX", "客户原始想法、模型结构化产物和文档关联")
     + subsection("1. 项目摘要", `- 项目：${value(project.title)}\n- 原始想法：${value(project.idea)}\n- 文档包状态：${statusLine(project)}\n- 文件总数：${files.length}`)
+    + subsection("交付入口", "先阅读 [DELIVERY-OVERVIEW.md](DELIVERY-OVERVIEW.md)，再查看 review 评审记录和 contracts 可验证附件。")
     + subsection("2. 使用顺序", numberedList([
       "先阅读阶段 01，确认事实、假设、开放问题和范围外事项。",
       "依次评审阶段 02 至 07，确认产品、用户、流程、MVP、原型和技术结论。",
@@ -595,7 +599,12 @@ function renderIndex(project: Project, files: readonly MarkdownFile[]) {
     + "\n";
 }
 
-export function createMarkdownDocuments(project: Project): MarkdownFile[] {
+export function createMarkdownDocuments(project: Project, options: { purpose?: "formal" | "review" } = {}): MarkdownFile[] {
+  const reviewPackage = options.purpose === "review";
+  if (!reviewPackage && project.deliveryReview) {
+    const blockers = [...projectDeliveryBlockers(project), ...createEngineeringArtifacts(project).issues.filter((issue) => issue.severity === "blocker").map((issue) => `${issue.path}：${issue.message}`)];
+    if (blockers.length) throw new Error(`正式交付评审尚未完成：${blockers.join("；")}`);
+  }
   const files: MarkdownFile[] = [];
   const paths = new Set<string>();
   const add = (path: string, content: string) => {
@@ -626,7 +635,16 @@ export function createMarkdownDocuments(project: Project): MarkdownFile[] {
   project.engineering.tasks.forEach((task) => add(`engineering/tasks/${safePathSegment(task.id, "task")}-${slug(task.title, "task")}.md`, renderTask(project, task)));
   add("engineering/DEVELOPMENT-READINESS.md", renderReadiness(project));
   add("engineering/TRACEABILITY.md", renderTraceability(project));
+  createDeliveryFiles(project).forEach((file) => add(file.path, file.content));
   add("README.md", renderIndex(project, [...files, { path: "README.md", content: "" }]));
+  if (reviewPackage) {
+    const pending = [...(project.readiness?.status !== "ready" ? ["整体开发准入审计尚未完成或未通过；请继续审计或由开发人员检查，不能作为正式交付基线。"] : []), ...projectDeliveryBlockers(project), ...createEngineeringArtifacts(project).issues.map((issue) => `${issue.path}：${issue.message}`)];
+    const notice = "方案草稿 · 待技术评审。此包用于沟通和研发接手，不代表技术风险已验证、正式交付已确认或可以直接上线。";
+    for (const file of files) if (file.path.endsWith(".md")) file.content = `> ${notice}\n\n${file.content}`;
+    add("START-HERE.md", `# 先看这里：把方案交给开发人员\n\n${notice}\n\n你无需填写技术评审表即可下载和分享这份方案。先核对目标用户、核心功能及范围是否符合你的想法，再把整个包交给开发人员。\n\n请开发人员核对接口、数据、权限、验收和风险；有疑问时用业务语言向你确认。\n\n## 待技术评审事项\n\n${pending.length ? pending.map((item) => `- ${item}`).join("\n") : "- 当前未发现待处理项，仍须由开发人员验证实际实现和运行结果。"}`);
+  }
+  const manifest = files.find((file) => file.path === "MANIFEST.json");
+  if (manifest) manifest.content = JSON.stringify({ ...JSON.parse(manifest.content), ...(reviewPackage ? { deliveryStatus: "draft_for_technical_review", formallyApproved: false, auditStatus: project.readiness?.status ?? "not_completed" } : {}), files: files.map((file) => file.path), fileCount: files.length }, null, 2) + "\n";
   return files;
 }
 

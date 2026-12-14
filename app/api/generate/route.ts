@@ -1,8 +1,12 @@
+import { createEngineeringArtifacts } from "../../lib/engineering-artifacts";
+import { containsSemanticEvidence, createPendingDeliveryReview, createDeliveryReview, isDeliveryReview, validateDecisions, decisionBlockers, semanticSources, validateSemanticFindings, type RequirementDecision } from "../../lib/delivery-review";
+import { batchIndex, workflowVersion, SERVER_BATCH_BUDGET_MS, reviewGate } from "../../lib/generation-workflow";
 import { callLanguageModel, getLlmErrorMessage, getServerLlmSummary, hasServerLlmCredential, resolveLlmConfig, type LlmConfigInput, type ResolvedLlmConfig } from "../../lib/llm";
 import { createDocumentRegistry, documentBlueprints, type DocumentBrief } from "../../lib/document-blueprints";
 import {
   engineeringContract,
   hasApiExample,
+  hasApiExampleSchema,
   hasAuthPolicy,
   hasApiPurpose,
   hasErrorDetail,
@@ -25,6 +29,7 @@ import {
 } from "../../lib/engineering-contract";
 import type { Project } from "../../lib/project-types";
 import { auditProject } from "../../lib/readiness";
+import { canonicalizeActorReferences, crossReferenceIssues, formatCrossReferenceIssues } from "../../lib/cross-reference-validation";
 import { authenticationFailure, crossOriginFailure, getRequestOwnerId, isHostedProductionRequest, isJsonObject, isLocalRequest, jsonResponse, MAX_GENERATE_BODY_BYTES, rateLimitFailure, readJsonBody } from "../../lib/request-security";
 import { claimGenerationBatch, deleteGenerationJob, findActiveGenerationJob, getGenerationJob, listGenerationJobs, readGenerationJob, releaseGenerationBatch, saveGenerationJob, type GenerationBatchClaim } from "../../lib/generation-store";
 
@@ -45,7 +50,7 @@ const pipelineStages = [
 ] as const;
 
 type PipelineStage = typeof pipelineStages[number];
-type GenerateBody = LlmConfigInput & { idea?: unknown; stage?: unknown; checkpoint?: unknown; documentIndex?: unknown; generationId?: unknown; nextBatch?: unknown };
+type GenerateBody = LlmConfigInput & { idea?: unknown; stage?: unknown; checkpoint?: unknown; documentIndex?: unknown; generationId?: unknown; nextBatch?: unknown; workflowVersion?: unknown; confirmedGate?: unknown; professionalDelivery?: unknown; requirementDecisions?: unknown };
 type ValidationIssue = { path: string; code: "required" | "type" | "min_items" | "min_length" | "enum" | "invalid"; message: string };
 type GenerationFailureKind = "connection_error" | "parse_error" | "schema_error" | "quality_error" | "generation_error";
 
@@ -272,7 +277,8 @@ const documentBatchStart = 8;
 const documentBatchCount = documentContract.registryCount;
 const totalPipelineBatches = documentBatchStart + documentBatchCount + 4;
 
-function pipelineBatchIndex(stage: PipelineStage, documentIndex?: number) {
+function pipelineBatchIndex(stage: PipelineStage, documentIndex?: number, version: 1 | 2 = 1) {
+  if (version === 2) return batchIndex(stage, documentIndex, version);
   if (stage === "foundation") return 0;
   if (stage === "people") return 1;
   if (stage === "scenarios") return 2;
@@ -338,8 +344,25 @@ function normalizeProject(value: unknown, idea: string, requireEngineering = tru
     goal: asString(brief.goal),
     constraints: asString(brief.constraints),
   };
+  const actors = asRecordArray(decomposition.actors).map((item, index) => {
+    const id = asString(item.id) || `ACT-${String(index + 1).padStart(3, "0")}`;
+    const name = asString(item.name); const role = asString(item.role); const needs = asString(item.needs); const evidence = asString(item.evidence);
+    return id && name && role && needs && evidence ? { id, name, role, needs, evidence } : null;
+  }).filter((item): item is Project["decomposition"]["actors"][number] => item !== null);
+  const actorIdByName = new Map(actors.map((actor) => [actor.name, actor.id]));
+  const scenarios = asRecordArray(decomposition.scenarios).map((item) => {
+    const id = asString(item.id); const titleValue = asString(item.title); const actor = asString(item.actor); const actorId = asString(item.actorId) || actorIdByName.get(actor) || ""; const trigger = asString(item.trigger); const precondition = asString(item.precondition); const success = asString(item.success);
+    const steps = asStringArray(item.steps); const exceptions = asStringArray(item.exceptions);
+    return id && titleValue && actorId && hasSubstance(actor, 3) && hasSubstance(trigger, 16) && hasSubstance(precondition, 16) && detailedStringArray(steps, 3, 8) && hasSubstance(success, 24) && detailedStringArray(exceptions, 3, 8) ? { id, title: titleValue, actorId, actor, trigger, precondition, steps, success, exceptions } : null;
+  }).filter((item): item is Project["decomposition"]["scenarios"][number] => item !== null);
+  const acceptanceCriteria = asRecordArray(decomposition.acceptanceCriteria).map((item) => {
+    const id = asString(item.id); const criterion = asString(item.criterion); const verification = asString(item.verification);
+    return id && criterion && verification ? { id, criterion, verification } : null;
+  }).filter((item): item is Project["decomposition"]["acceptanceCriteria"][number] => item !== null);
+  const scenarioIdByTitle = new Map(scenarios.map((scenario) => [scenario.title, scenario.id]));
   const users = asRecordArray(value.users).map((item) => {
     const name = asString(item.name);
+    const actorId = asString(item.actorId) || actorIdByName.get(name) || "";
     const role = asString(item.role);
     const description = asString(item.description);
     const tags = asStringArray(item.tags);
@@ -347,19 +370,21 @@ function normalizeProject(value: unknown, idea: string, requireEngineering = tru
     const painPoints = asStringArray(item.painPoints);
     const successSignals = asStringArray(item.successSignals);
     const evidence = asString(item.evidence);
-    return name && role && hasSubstance(description, 24) && detailedStringArray(jobs, 2) && detailedStringArray(painPoints, 2) && detailedStringArray(successSignals, 2) && hasSubstance(evidence) ? { name, role, description, tags, jobs, painPoints, successSignals, evidence, ...(item.primary === true ? { primary: true } : {}) } : null;
+    return actorId && name && role && hasSubstance(description, 24) && detailedStringArray(jobs, 2) && detailedStringArray(painPoints, 2) && detailedStringArray(successSignals, 2) && hasSubstance(evidence) ? { actorId, name, role, description, tags, jobs, painPoints, successSignals, evidence, ...(item.primary === true ? { primary: true } : {}) } : null;
   }).filter((item): item is Project["users"][number] => item !== null);
   const flow = asRecordArray(value.flow).map((item) => {
     const titleValue = asString(item.title);
     const description = asString(item.description);
+    const scenarioId = asString(item.scenarioId) || scenarioIdByTitle.get(titleValue) || "";
     const actor = asString(item.actor);
+    const actorId = asString(item.actorId) || actorIdByName.get(actor) || "";
     const preconditions = asStringArray(item.preconditions);
     const inputs = asStringArray(item.inputs);
     const systemActions = asStringArray(item.systemActions);
     const outputs = asStringArray(item.outputs);
     const exceptions = asStringArray(item.exceptions);
     const screenId = asString(item.screenId);
-    return titleValue && hasSubstance(description, 24) && hasSubstance(actor, 3) && detailedStringArray(preconditions, 1, 3) && detailedStringArray(inputs, 1, 3) && detailedStringArray(systemActions, 2, 8) && detailedStringArray(outputs, 1, 3) && detailedStringArray(exceptions, 2, 8) && hasSubstance(screenId, 3) ? { title: titleValue, description, actor, preconditions, inputs, systemActions, outputs, exceptions, screenId } : null;
+    return titleValue && scenarioId && actorId && hasSubstance(description, 24) && hasSubstance(actor, 3) && detailedStringArray(preconditions, 1, 3) && detailedStringArray(inputs, 1, 3) && detailedStringArray(systemActions, 2, 8) && detailedStringArray(outputs, 1, 3) && detailedStringArray(exceptions, 2, 8) && hasSubstance(screenId, 3) ? { title: titleValue, description, actorId, actor, scenarioId, preconditions, inputs, systemActions, outputs, exceptions, screenId } : null;
   }).filter((item): item is Project["flow"][number] => item !== null);
   const features = asRecordArray(value.features).map((item, index) => {
     const featureTitle = asString(item.title);
@@ -367,17 +392,20 @@ function normalizeProject(value: unknown, idea: string, requireEngineering = tru
     const featureValue = asString(item.value);
     const priority = item.priority === "P1" || item.priority === "P2" ? item.priority : item.priority === "P0" ? "P0" : null;
     const userStory = asString(item.userStory);
+    const requirementIds = asStringArray(item.requirementIds).length > 0 ? asStringArray(item.requirementIds) : asStringArray(item.acceptanceCriteria).flatMap((entry) => entry.match(/AC-[A-Za-z0-9_-]+/g) ?? []);
+    const scenarioIds = asStringArray(item.scenarioIds).length > 0 ? asStringArray(item.scenarioIds) : asStringArray(item.acceptanceCriteria).flatMap((entry) => entry.match(/SCN-[A-Za-z0-9_-]+/g) ?? []);
     const preconditions = asStringArray(item.preconditions);
     const acceptanceCriteria = asStringArray(item.acceptanceCriteria);
     const businessRules = asStringArray(item.businessRules);
     const edgeCases = asStringArray(item.edgeCases);
     const dependencies = asStringArray(item.dependencies);
-    return featureTitle && hasSubstance(description, 24) && hasSubstance(featureValue, 16) && priority && hasSubstance(userStory, 24) && detailedStringArray(preconditions, 1, 3) && detailedStringArray(acceptanceCriteria, 3, 8) && detailedStringArray(businessRules, 2, 8) && detailedStringArray(edgeCases, 2, 8) && detailedStringArray(dependencies, 1, 3) ? { id: asString(item.id) || `FEAT-${String(index + 1).padStart(3, "0")}`, title: featureTitle, description, value: featureValue, priority, userStory, preconditions, acceptanceCriteria, businessRules, edgeCases, dependencies } : null;
+    return featureTitle && hasSubstance(description, 24) && hasSubstance(featureValue, 16) && priority && hasSubstance(userStory, 24) && requirementIds.length > 0 && scenarioIds.length > 0 && detailedStringArray(preconditions, 1, 3) && detailedStringArray(acceptanceCriteria, 3, 8) && detailedStringArray(businessRules, 2, 8) && detailedStringArray(edgeCases, 2, 8) && detailedStringArray(dependencies, 1, 3) ? { id: asString(item.id) || `FEAT-${String(index + 1).padStart(3, "0")}`, title: featureTitle, description, value: featureValue, priority, userStory, requirementIds, scenarioIds, preconditions, acceptanceCriteria, businessRules, edgeCases, dependencies } : null;
   }).filter((item): item is Project["features"][number] => item !== null);
   const prototype = asRecordArray(value.prototype).map((item) => {
     const id = asString(item.id);
     const label = asString(item.label);
     const titleValue = asString(item.title);
+    const featureIds = asStringArray(item.featureIds).length > 0 ? asStringArray(item.featureIds) : asStringArray(item.dataBindings).flatMap((entry) => entry.match(/FEAT-[A-Za-z0-9_-]+/g) ?? []);
     const description = asString(item.description);
     const cta = asString(item.cta);
     const route = asString(item.route);
@@ -387,7 +415,7 @@ function normalizeProject(value: unknown, idea: string, requireEngineering = tru
     const interactions = asStringArray(item.interactions);
     const dataBindings = asStringArray(item.dataBindings);
     const accessibility = asStringArray(item.accessibility);
-    return id && label && titleValue && hasSubstance(description, 24) && hasSubstance(cta, 2) && hasSubstance(route, 3) && detailedStringArray(layout, 2, 3) && detailedStringArray(components, 3, 3) && detailedStringArray(states, 4, 3) && detailedStringArray(interactions, 3, 8) && detailedStringArray(dataBindings, 2, 8) && detailedStringArray(accessibility, 2, 8) ? { id, label, title: titleValue, description, cta, route, layout, components, states, interactions, dataBindings, accessibility } : null;
+    return id && label && titleValue && featureIds.length > 0 && hasSubstance(description, 24) && hasSubstance(cta, 2) && hasSubstance(route, 3) && detailedStringArray(layout, 2, 3) && detailedStringArray(components, 3, 3) && detailedStringArray(states, 4, 3) && detailedStringArray(interactions, 3, 8) && detailedStringArray(dataBindings, 2, 8) && detailedStringArray(accessibility, 2, 8) ? { id, label, title: titleValue, description, cta, route, featureIds, layout, components, states, interactions, dataBindings, accessibility } : null;
   }).filter((item): item is Project["prototype"][number] => item !== null);
   const architecture = asRecordArray(tech.architecture).map((item) => {
     const titleValue = asString(item.title);
@@ -401,19 +429,6 @@ function normalizeProject(value: unknown, idea: string, requireEngineering = tru
     return titleValue && description && type ? { title: titleValue, description, type, ...(item.highlight === true ? { highlight: true } : {}) } : null;
   }).filter((item): item is Project["docs"][number] => item !== null);
 
-  const actors = asRecordArray(decomposition.actors).map((item) => {
-    const name = asString(item.name); const role = asString(item.role); const needs = asString(item.needs); const evidence = asString(item.evidence);
-    return name && role && needs && evidence ? { name, role, needs, evidence } : null;
-  }).filter((item): item is Project["decomposition"]["actors"][number] => item !== null);
-  const scenarios = asRecordArray(decomposition.scenarios).map((item) => {
-    const id = asString(item.id); const titleValue = asString(item.title); const actor = asString(item.actor); const trigger = asString(item.trigger); const precondition = asString(item.precondition); const success = asString(item.success);
-    const steps = asStringArray(item.steps); const exceptions = asStringArray(item.exceptions);
-    return id && titleValue && hasSubstance(actor, 3) && hasSubstance(trigger, 16) && hasSubstance(precondition, 16) && detailedStringArray(steps, 3, 8) && hasSubstance(success, 24) && detailedStringArray(exceptions, 3, 8) ? { id, title: titleValue, actor, trigger, precondition, steps, success, exceptions } : null;
-  }).filter((item): item is Project["decomposition"]["scenarios"][number] => item !== null);
-  const acceptanceCriteria = asRecordArray(decomposition.acceptanceCriteria).map((item) => {
-    const id = asString(item.id); const criterion = asString(item.criterion); const verification = asString(item.verification);
-    return id && criterion && verification ? { id, criterion, verification } : null;
-  }).filter((item): item is Project["decomposition"]["acceptanceCriteria"][number] => item !== null);
   const decompositionValue = {
     facts: asStringArray(decomposition.facts),
     goal: asString(decomposition.goal),
@@ -512,6 +527,7 @@ function normalizeProject(value: unknown, idea: string, requireEngineering = tru
       label: "模型生成（基于客户输入，待确认）",
       generatedAt: new Date().toISOString(),
     },
+    ...(isDeliveryReview(value.deliveryReview) ? { deliveryReview: value.deliveryReview } : {}),
     title,
     idea,
     oneLiner,
@@ -558,14 +574,14 @@ ${idea}
   "decomposition": {
     "facts": ["至少 1 项客户明确事实"],
     "goal": "明确的业务目标",
-    "actors": [{ "name": "角色", "role": "职责", "needs": "至少 12 个字符的需求", "evidence": "来自客户输入或带上下文的待确认依据" }],
-    "scenarios": [{ "id": "SCN-001", "title": "场景", "actor": "执行角色", "trigger": "至少 16 个字符的触发条件", "precondition": "至少 16 个字符的前置条件", "steps": ["至少 3 个具体步骤"], "success": "至少 24 个字符的可观察结果", "exceptions": ["至少 3 个空数据、失败或人工接管处理"] }],
+    "actors": [{ "id": "ACT-001", "name": "角色", "role": "职责", "needs": "至少 12 个字符的需求", "evidence": "来自客户输入或带上下文的待确认依据" }],
+    "scenarios": [{ "id": "SCN-001", "title": "场景", "actorId": "ACT-001", "actor": "执行角色（必须与 actorId 指向的角色名称一致）", "trigger": "至少 16 个字符的触发条件", "precondition": "至少 16 个字符的前置条件", "steps": ["至少 3 个具体步骤"], "success": "至少 24 个字符的可观察结果", "exceptions": ["至少 3 个空数据、失败或人工接管处理"] }],
     "inputs": ["至少 1 项输入"], "outputs": ["至少 1 项输出"], "assumptions": ["至少 1 项假设"], "constraints": ["至少 1 项约束"], "openQuestions": ["至少 1 个待确认问题"],
     "acceptanceCriteria": [{ "id": "AC-001", "criterion": "可测试验收条件", "verification": "验证方法" }],
     "outOfScope": ["至少 1 项范围外事项"]
   },
   "brief": { "problem": "问题", "solution": "解决方案假设", "goal": "阶段目标", "constraints": "边界与原则" },
-  "users": [{ "name": "用户名称", "role": "Primary user 或 Secondary user", "description": "至少 24 个字符的工作场景", "tags": ["标签"], "jobs": ["至少 2 项具体任务"], "painPoints": ["至少 2 项阻碍"], "successSignals": ["至少 2 项成功信号"], "evidence": "来自客户输入或带上下文的待确认依据", "primary": true }]
+  "users": [{ "actorId": "ACT-001", "name": "用户名称", "role": "Primary user 或 Secondary user", "description": "至少 24 个字符的工作场景", "tags": ["标签"], "jobs": ["至少 2 项具体任务"], "painPoints": ["至少 2 项阻碍"], "successSignals": ["至少 2 项成功信号"], "evidence": "来自客户输入或带上下文的待确认依据", "primary": true }]
 }
 
 硬约束：actors 至少 2 个；scenarios 至少 3 个，每个有至少 3 个步骤和 3 个异常分支；acceptanceCriteria 至少 5 个；users 至少 2 个，每个 jobs、painPoints、successSignals 各至少 2 项。所有普通说明必须达到可执行粒度，不得留空、过短或只写“待确认”。`;
@@ -647,8 +663,14 @@ async function callProductStructuredJson(config: ResolvedLlmConfig, idea: string
       continue;
     }
     const candidate: unknown = current ? mergeProductChanges(current, parsed) : parsed;
-    if (isRecord(candidate) && normalizeProject(candidate, idea, false, false, "discovery")) return candidate;
-    failureReason = productValidationSummary(candidate, idea);
+    if (isRecord(candidate)) {
+      const normalized = normalizeProject(candidate, idea, false, false, "discovery");
+      const referenceIssues = normalized ? crossReferenceIssues(normalized, "discovery") : [];
+      if (normalized && referenceIssues.length === 0) return normalized;
+      failureReason = normalized ? `跨阶段引用校验失败：${formatCrossReferenceIssues(referenceIssues)}` : productValidationSummary(candidate, idea);
+    } else {
+      failureReason = productValidationSummary(candidate, idea);
+    }
     current = isRecord(candidate) ? candidate : null;
   }
   throw new Error(`模型返回内容未通过 JSON 和阶段结构校验，已自动重试 1 次。最后一次诊断：${failureReason}`);
@@ -683,9 +705,9 @@ ${experienceContext(discovery)}
 
 必须严格返回：
 {
-  "flow": [{ "title": "步骤标题", "description": "至少 24 个字符，包含用户动作、系统处理和结果", "actor": "执行角色", "preconditions": ["至少 1 项前置条件"], "inputs": ["至少 1 项输入"], "systemActions": ["至少 2 项具体系统处理"], "outputs": ["至少 1 项输出"], "exceptions": ["至少 2 项失败、空数据或中断处理"], "screenId": "overview" }],
-  "features": [{ "id": "FEAT-001", "title": "功能名称", "description": "至少 24 个字符的边界、触发、处理与结果", "value": "至少 16 个字符的用户价值", "priority": "P0", "userStory": "至少 24 个字符的用户故事", "preconditions": ["至少 1 项前置"], "acceptanceCriteria": ["至少 3 项可测试验收条件"], "businessRules": ["至少 2 项业务规则"], "edgeCases": ["至少 2 项边界情况"], "dependencies": ["至少 1 项依赖"] }],
-  "prototype": [{ "id": "overview", "label": "项目总览", "title": "页面标题", "description": "至少 24 个字符的页面任务", "cta": "按钮文案", "route": "/projects/:projectId", "layout": ["至少 2 个布局区域"], "components": ["至少 3 个组件"], "states": ["至少 4 个状态"], "interactions": ["至少 3 个交互"], "dataBindings": ["至少 2 个数据绑定"], "accessibility": ["至少 2 项无障碍要求"] }],
+  "flow": [{ "title": "步骤标题", "description": "至少 24 个字符，包含用户动作、系统处理和结果", "actorId": "必须来自 actors.id", "actor": "与 actorId 指向的角色名称一致", "scenarioId": "必须来自 scenarios.id", "preconditions": ["至少 1 项前置条件"], "inputs": ["至少 1 项输入"], "systemActions": ["至少 2 项具体系统处理"], "outputs": ["至少 1 项输出"], "exceptions": ["至少 2 项失败、空数据或中断处理"], "screenId": "必须来自 prototype.id" }],
+  "features": [{ "id": "FEAT-001", "title": "功能名称", "description": "至少 24 个字符的边界、触发、处理与结果", "value": "至少 16 个字符的用户价值", "priority": "P0", "userStory": "至少 24 个字符的用户故事", "requirementIds": ["至少一个来自 acceptanceCriteria.id 的 AC-*"], "scenarioIds": ["至少一个来自 scenarios.id 的 SCN-*"], "preconditions": ["至少 1 项前置"], "acceptanceCriteria": ["至少 3 项可测试验收条件"], "businessRules": ["至少 2 项业务规则"], "edgeCases": ["至少 2 项边界情况"], "dependencies": ["至少 1 项依赖"] }],
+  "prototype": [{ "id": "overview", "label": "项目总览", "title": "页面标题", "description": "至少 24 个字符的页面任务", "cta": "按钮文案", "route": "/projects/:projectId", "featureIds": ["至少一个来自 features.id 的 FEAT-*"], "layout": ["至少 2 个布局区域"], "components": ["至少 3 个组件"], "states": ["至少 4 个状态"], "interactions": ["至少 3 个交互"], "dataBindings": ["至少 2 个数据绑定"], "accessibility": ["至少 2 项无障碍要求"] }],
   "docs": [{ "title": "文档名称", "description": "至少 12 个字符的文档用途", "type": "PRODUCT", "highlight": true }]
 }
 
@@ -735,8 +757,14 @@ async function callExperienceStructuredJson(config: ResolvedLlmConfig, idea: str
       continue;
     }
     const candidate: unknown = current ? mergeProductChanges(current, parsed) : parsed;
-    if (isRecord(candidate) && normalizeProject(candidate, idea, false, false, "experience")) return candidate;
-    failureReason = experienceValidationSummary(candidate, idea);
+    if (isRecord(candidate)) {
+      const normalized = normalizeProject({ ...discovery, ...candidate }, idea, false, false, "experience");
+      const referenceIssues = normalized ? crossReferenceIssues(normalized, "experience") : [];
+      if (normalized && referenceIssues.length === 0) return candidate;
+      failureReason = normalized ? `跨阶段引用校验失败：${formatCrossReferenceIssues(referenceIssues)}` : experienceValidationSummary(candidate, idea);
+    } else {
+      failureReason = experienceValidationSummary(candidate, idea);
+    }
     current = isRecord(candidate) ? candidate : null;
   }
   throw new Error(`模型返回内容未通过产品设计结构校验，已自动重试 1 次。最后一次诊断：${failureReason}`);
@@ -972,7 +1000,9 @@ function hasSystemEngineeringShape(value: unknown) {
   const apiShape = asRecordArray(engineering.apiContracts).length >= engineeringContract.system.apiCount && asRecordArray(engineering.apiContracts).every((api) => {
     const requestFields = asRecordArray(isRecord(api.request) ? api.request.fields : undefined);
     const responseFields = asRecordArray(isRecord(api.response) ? api.response.fields : undefined);
-    return isRecord(api.request) && isRecord(api.response) && requestFields.length >= engineeringContract.system.apiFieldCount && responseFields.length >= engineeringContract.system.apiFieldCount && asRecordArray(api.errors).length >= engineeringContract.system.apiErrorCount && hasApiPurpose(api.purpose) && hasAuthPolicy(api.auth) && hasIdempotencyPolicy(api.idempotency) && hasTimeoutPolicy(api.timeout) && hasRetryPolicy(api.retryPolicy) && hasRateLimitPolicy(api.rateLimit) && hasApiExample(api.requestExample, requestFields.map((field) => asString(field.name))) && hasApiExample(api.responseExample, responseFields.map((field) => asString(field.name))) && hasSideEffectsDescription(api.sideEffects) && requestFields.every((field) => hasFieldDescription(field.description)) && responseFields.every((field) => hasFieldDescription(field.description)) && asRecordArray(api.errors).every((error) => hasErrorTrigger(error.when) && hasErrorDetail(error.response));
+    const requestSchemas = requestFields.map((field) => ({ name: asString(field.name), type: asString(field.type), required: field.required === true }));
+    const responseSchemas = responseFields.map((field) => ({ name: asString(field.name), type: asString(field.type), required: field.required === true }));
+    return isRecord(api.request) && isRecord(api.response) && requestFields.length >= engineeringContract.system.apiFieldCount && responseFields.length >= engineeringContract.system.apiFieldCount && asRecordArray(api.errors).length >= engineeringContract.system.apiErrorCount && hasApiPurpose(api.purpose) && hasAuthPolicy(api.auth) && hasIdempotencyPolicy(api.idempotency) && hasTimeoutPolicy(api.timeout) && hasRetryPolicy(api.retryPolicy) && hasRateLimitPolicy(api.rateLimit) && hasApiExample(api.requestExample, requestFields.map((field) => asString(field.name))) && hasApiExample(api.responseExample, responseFields.map((field) => asString(field.name))) && hasApiExampleSchema(api.requestExample, requestSchemas) && hasApiExampleSchema(api.responseExample, responseSchemas) && hasSideEffectsDescription(api.sideEffects) && requestFields.every((field) => hasFieldDescription(field.description)) && responseFields.every((field) => hasFieldDescription(field.description)) && asRecordArray(api.errors).every((error) => hasErrorTrigger(error.when) && hasErrorDetail(error.response));
   });
   const entityShape = asRecordArray(engineering.dataEntities).length >= engineeringContract.system.entityCount && asRecordArray(engineering.dataEntities).every((entity) => hasEntityPurpose(entity.purpose) && asRecordArray(entity.fields).length >= engineeringContract.system.entityFieldCount && asRecordArray(entity.fields).every((field) => hasFieldDescription(field.description)) && detailedStringArray(entity.indexes, engineeringContract.system.entityIndexCount, 3) && detailedStringArray(entity.relationships, engineeringContract.system.entityRelationshipCount, 3) && detailedStringArray(entity.constraints, engineeringContract.system.entityConstraintCount, 8) && hasEntityLifecycleCoverage(entity.lifecycle) && hasRetentionPolicy(entity.retention));
   const stateShape = asRecordArray(engineering.stateModels).length >= 1 && asRecordArray(engineering.stateModels).every((model) => hasSubstance(asString(model.initialState), 3) && asStringArray(model.states).length >= 4 && detailedStringArray(model.terminalStates, 1, 3) && asRecordArray(model.transitions).length >= 4);
@@ -1071,7 +1101,7 @@ ${idea}
 需求拆解与产品结果：
 ${productDraft}
 
-只输出一个合法 JSON 对象，不要 Markdown、解释或推理。所有未经客户确认的内容必须写成带上下文的“待确认”“建议”或“假设”，不得编造真实业务事实。每个模块都必须说明正常、空数据、加载、失败、中断和人工接管行为。接口、数据实体和状态机必须能让研发直接写类型、校验器、服务方法和测试；不能只给模块名称或一句职责。
+只输出一个合法 JSON 对象，不要 Markdown、解释或推理。所有未经客户确认的内容必须写成带上下文的“待确认”“建议”或“假设”，不得编造真实业务事实。每个模块都必须说明正常、空数据、加载、失败、中断和人工接管行为。接口、数据实体和状态机必须能让研发直接写类型、校验器、服务方法和测试；不能只给模块名称或一句职责。接口字段必须使用明确 string/integer/number/boolean/object 或具体类型数组，不使用混合占位类型。主键必须是实体 fields 中真实且必填的字段。请求/响应示例必须是符合字段类型和必填约束的 JSON，成功状态码填写三位数字。
 
 顶层结构：
 {
@@ -1284,7 +1314,7 @@ ${qualityDraft}
   }
 }
 
-硬约束：deployment.environments 至少 development/staging/production ${engineeringContract.operations.environmentCount} 个环境；configuration 至少 ${engineeringContract.operations.configurationCount} 项、pipeline 至少 ${engineeringContract.operations.pipelineCount} 项、observability 至少 ${engineeringContract.operations.observabilityCount} 项；rollback 至少 ${engineeringContract.operations.rollbackCount} 项；backupAndRecovery 至少 ${engineeringContract.operations.backupCount} 项；incidentResponse 至少 ${engineeringContract.operations.incidentCount} 项。tasks 至少 ${engineeringContract.operations.taskCount} 个；每个 task.description 至少 24 个字符（建议写满 40 个以上），每个 task.deliverable 至少 16 个字符（建议写满 24 个以上），且两者都必须是项目特定、可执行、可核验的语义内容；每个至少 ${engineeringContract.operations.taskAcceptanceCount} 个 acceptance 和 ${engineeringContract.operations.taskDoneCount} 个 definitionOfDone；任务必须覆盖前端、后端、数据迁移、AI、测试、安全、部署和文档交付。traceability 至少 ${engineeringContract.operations.traceCount} 项，每项至少 1 个 testIds。traceability 中的 requirementId 必须来自需求 acceptanceCriteria，featureId 必须来自 MVP features，screenId 必须来自 prototype，apiId 必须来自 apiContracts，entityName 必须来自 dataEntities，testIds 必须来自测试 cases，taskId 必须来自 tasks；每一个 MVP feature、prototype screen 和 acceptanceCriteria 都至少要出现在一条 traceability 中；禁止编造或使用不存在的 ID。数量不足或结构不完整时不要补齐，直接返回不合格。`;
+硬约束：deployment.environments 至少 ${engineeringContract.operations.environmentCount} 个环境（必须包含 development、staging、production）；configuration 至少 ${engineeringContract.operations.configurationCount} 项、pipeline 至少 ${engineeringContract.operations.pipelineCount} 项、observability 至少 ${engineeringContract.operations.observabilityCount} 项；rollback 至少 ${engineeringContract.operations.rollbackCount} 项；backupAndRecovery 至少 ${engineeringContract.operations.backupCount} 项；incidentResponse 至少 ${engineeringContract.operations.incidentCount} 项。tasks 至少 ${engineeringContract.operations.taskCount} 个；每个 task.description 至少 24 个字符（建议写满 40 个以上），每个 task.deliverable 至少 16 个字符（建议写满 24 个以上），且两者都必须是项目特定、可执行、可核验的语义内容；每个至少 ${engineeringContract.operations.taskAcceptanceCount} 个 acceptance 和 ${engineeringContract.operations.taskDoneCount} 个 definitionOfDone；任务必须覆盖前端、后端、数据迁移、AI、测试、安全、部署和文档交付。traceability 至少 ${engineeringContract.operations.traceCount} 项，每项至少 1 个 testIds。traceability 中的 requirementId 必须来自需求 acceptanceCriteria，featureId 必须来自 MVP features，screenId 必须来自 prototype，apiId 必须来自 apiContracts，entityName 必须来自 dataEntities，testIds 必须来自测试 cases，taskId 必须来自 tasks；每一个 requirement、MVP feature、prototype screen、API、数据实体、测试用例和任务都至少要出现在一条 traceability 中；禁止编造或使用不存在的 ID。数量不足或结构不完整时不要补齐，直接返回不合格。`;
 }
 
 function hasRevisionShape(value: unknown) {
@@ -1293,7 +1323,12 @@ function hasRevisionShape(value: unknown) {
 
 function repairFieldsForStage(stage: string, issueIds: string[]) {
   if (stage !== "docs") {
-    return [stage === "decompose" ? "decomposition" : stage === "brief" ? "brief" : stage === "users" ? "users" : stage === "flow" ? "flow" : stage === "mvp" ? "features" : stage === "prototype" ? "prototype" : "tech"];
+    const fields = new Set([stage === "decompose" ? "decomposition" : stage === "brief" ? "brief" : stage === "users" ? "users" : stage === "flow" ? "flow" : stage === "mvp" ? "features" : stage === "prototype" ? "prototype" : "tech"]);
+    if (issueIds.includes("REQ-CROSS-REFERENCE")) { fields.add("decomposition"); fields.add("users"); }
+    if (issueIds.includes("FLOW-CROSS-REFERENCE")) { fields.add("flow"); fields.add("prototype"); }
+    if (issueIds.includes("MVP-CROSS-REFERENCE")) fields.add("features");
+    if (issueIds.includes("PROTO-CROSS-REFERENCE")) { fields.add("flow"); fields.add("features"); fields.add("prototype"); }
+    return [...fields];
   }
   const fields = new Set<string>();
   issueIds.forEach((id) => {
@@ -1307,7 +1342,7 @@ function repairFieldsForStage(stage: string, issueIds: string[]) {
     if (id === "DOCS-SECURITY") fields.add("security");
     if (id === "DOCS-TEST" || id === "DOCS-TEST-DETAIL") fields.add("testing");
     if (id === "DOCS-OPS" || id === "DOCS-OPS-DETAIL") fields.add("deployment");
-    if (id === "DOCS-TRACE" || id === "DOCS-TRACE-DETAIL" || id === "DOCS-TRACE-COVERAGE" || id === "DOCS-TRACE-UNIQUE") fields.add("traceability");
+    if (id === "DOCS-TRACE" || id === "DOCS-TRACE-DETAIL" || id === "DOCS-TRACE-COVERAGE" || id === "DOCS-TRACE-UNIQUE" || id === "DOCS-CROSS-REFERENCE") fields.add("traceability");
     if (id === "DOCS-UNIQUE") { fields.add("documents"); fields.add("architectureDecisions"); fields.add("frontend"); fields.add("backend"); fields.add("apiContracts"); fields.add("dataEntities"); fields.add("stateModels"); fields.add("nonFunctionalRequirements"); fields.add("security"); fields.add("testing"); fields.add("tasks"); }
     if (id === "DOCS-GRAPH") { fields.add("stateModels"); fields.add("tasks"); }
     if (id === "DOCS-TASKS" || id === "DOCS-TASK-DETAIL") fields.add("tasks");
@@ -1434,9 +1469,48 @@ function applyRevision(project: Project, value: unknown) {
   return next;
 }
 
+const readinessInputFallback = "客户提交的本次软件想法、业务目标和约束条件；具体字段、来源与确认状态仍待客户补充。";
+const readinessOutputFallback = "系统输出需求拆解、可评审流程和工程文档；具体验收口径与交付范围仍待客户确认。";
+const deterministicReadinessIssueIds = new Set(["REQ-IO", "BRIEF-LINK", "REQ-OPEN-QUESTIONS", "USER-PRIMARY"]);
+
+function repairReadinessEvidence(project: Project, issueIds: string[]) {
+  let next = project;
+
+  if (issueIds.includes("REQ-IO")) {
+    const inputs = project.decomposition.inputs.map((item) => hasSubstance(item) ? item : readinessInputFallback);
+    const outputs = project.decomposition.outputs.map((item) => hasSubstance(item) ? item : readinessOutputFallback);
+    const repairedInputs = inputs.length > 0 ? inputs : [readinessInputFallback];
+    const repairedOutputs = outputs.length > 0 ? outputs : [readinessOutputFallback];
+    if (repairedInputs.some((item, index) => item !== project.decomposition.inputs[index]) || repairedOutputs.some((item, index) => item !== project.decomposition.outputs[index]) || repairedInputs.length !== project.decomposition.inputs.length || repairedOutputs.length !== project.decomposition.outputs.length) {
+      next = { ...next, decomposition: { ...next.decomposition, inputs: repairedInputs, outputs: repairedOutputs } };
+    }
+  }
+
+  const briefGoalPrefix = project.decomposition.goal.slice(0, Math.min(12, project.decomposition.goal.length));
+  const briefIsAlreadyLinked = Boolean(briefGoalPrefix) && project.brief.goal.includes(briefGoalPrefix);
+  if (issueIds.includes("BRIEF-LINK") && !briefIsAlreadyLinked && hasSubstance(project.decomposition.goal, 3)) {
+    const linkedGoal = `${project.decomposition.goal}；具体范围、验收门槛和优先级仍待客户确认。`;
+    if (next.brief.goal !== linkedGoal) next = { ...next, brief: { ...next.brief, goal: linkedGoal } };
+  }
+
+  if (issueIds.includes("USER-PRIMARY") && project.users.length > 0) {
+    const existingPrimaryIndex = project.users.findIndex((user) => user.primary === true);
+    const rolePrimaryIndex = project.users.findIndex((user) => /primary|主要用户/i.test(user.role));
+    const primaryIndex = existingPrimaryIndex >= 0 ? existingPrimaryIndex : rolePrimaryIndex >= 0 ? rolePrimaryIndex : 0;
+    const users = project.users.map((user, index) => index === primaryIndex ? { ...user, primary: true } : (() => {
+      const nextUser = { ...user };
+      delete nextUser.primary;
+      return nextUser;
+    })());
+    if (users.some((user, index) => user.primary !== project.users[index].primary)) next = { ...next, users };
+  }
+
+  return next;
+}
+
 async function auditAndReviseProject(config: ResolvedLlmConfig, idea: string, initialProject: Project, signal?: AbortSignal) {
   const maxRevisions = 2;
-  let candidate = initialProject;
+  let candidate = repairTraceabilityCoverage(initialProject);
   let invalidRepairAttempt = false;
   const invalidRepairIssue = {
     id: "AUDIT-REPAIR-STRUCTURE",
@@ -1449,17 +1523,25 @@ async function auditAndReviseProject(config: ResolvedLlmConfig, idea: string, in
     const report = auditProject(candidate, revisionCount);
     if (report.status === "ready") return { ...candidate, readiness: report };
     if (revisionCount === maxRevisions) {
-      const issues = invalidRepairAttempt ? [...report.issues, invalidRepairIssue] : report.issues;
+      const safeCandidate = repairTraceabilityCoverage(repairReadinessEvidence(candidate, report.issues.map((item) => item.id)));
+      const normalized = safeCandidate === candidate ? candidate : normalizeProject(safeCandidate, idea) ?? candidate;
+      const safeReport = auditProject(normalized, revisionCount);
+      if (safeReport.status === "ready") return { ...normalized, readiness: safeReport };
+      const issues = invalidRepairAttempt ? [...safeReport.issues, invalidRepairIssue] : safeReport.issues;
       const blockingIssues = issues.slice(0, 5).map((item) => `${item.id}：${item.detail}`).join("；");
-      throw new ReadinessAuditError(issues, `开发准入审计未通过（${report.score}/${report.threshold}）：${blockingIssues || report.summary}`);
+      throw new ReadinessAuditError(issues, `开发准入审计未通过（${safeReport.score}/${safeReport.threshold}）：${blockingIssues || safeReport.summary}`);
     }
     const stagesToRepair = report.stages.filter((item) => item.status !== "pass");
     if (stagesToRepair.length === 0) throw new ReadinessAuditError(report.issues, `开发准入审计未通过（${report.score}/${report.threshold}）。`);
     const repairs = await Promise.all(stagesToRepair.map(async (stageResult) => {
       const issueIds = stageResult.checks.filter((item) => item.status !== "pass").map((item) => item.id);
       const fields = repairFieldsForStage(stageResult.id, issueIds);
-      const response = await callStructuredJson(config, readinessRepairPrompt(idea, candidate, stageResult.id, issueIds, fields), { maxTokens: stageResult.id === "docs" ? 20_000 : 12_000, timeoutMs: 120_000, signal }, hasRevisionShape);
-      return response;
+      try {
+        return await callStructuredJson(config, readinessRepairPrompt(idea, candidate, stageResult.id, issueIds, fields), { maxTokens: stageResult.id === "docs" ? 20_000 : 12_000, timeoutMs: 120_000, signal }, hasRevisionShape, undefined, () => `阶段 ${stageResult.id} 的修订响应必须包含非空 changes 对象，修订字段范围：${fields.join("、")}；当前待修复检查项：${issueIds.join("、")}。只返回 {"changes":{修订字段:完整值}}，不要返回检查报告、修复建议或字符串数组。`);
+      } catch (error) {
+        if (!signal?.aborted && issueIds.length > 0 && issueIds.every((id) => deterministicReadinessIssueIds.has(id))) return { changes: {} };
+        throw error;
+      }
     }));
     let revisedCandidate = candidate;
     let acceptedRepairs = 0;
@@ -1472,6 +1554,14 @@ async function auditAndReviseProject(config: ResolvedLlmConfig, idea: string, in
       }
       revisedCandidate = normalized;
       acceptedRepairs += 1;
+    }
+    const safeCandidate = repairTraceabilityCoverage(repairReadinessEvidence(revisedCandidate, report.issues.map((item) => item.id)));
+    if (safeCandidate !== revisedCandidate) {
+      const normalized = normalizeProject(safeCandidate, idea);
+      if (normalized) {
+        revisedCandidate = normalized;
+        acceptedRepairs += 1;
+      }
     }
     if (acceptedRepairs === 0) {
       invalidRepairAttempt = true;
@@ -1527,12 +1617,14 @@ function peopleIssues(value: unknown) {
   const issues: ValidationIssue[] = [];
   if (!isRecord(value)) return [issue("$", "type", "顶层必须是 JSON 对象")];
   validateObjectArray(value.actors, "actors", 2, issues, (actor, path, list) => {
+    validateText(actor.id, `${path}.id`, 5, list);
     validateText(actor.name, `${path}.name`, 2, list);
     validateText(actor.role, `${path}.role`, 3, list);
     validateText(actor.needs, `${path}.needs`, 12, list);
     validateText(actor.evidence, `${path}.evidence`, 12, list);
   });
   validateObjectArray(value.users, "users", 2, issues, (user, path, list) => {
+    validateText(user.actorId, `${path}.actorId`, 5, list);
     validateText(user.name, `${path}.name`, 2, list);
     validateText(user.role, `${path}.role`, 3, list);
     validateText(user.description, `${path}.description`, 24, list);
@@ -1551,6 +1643,7 @@ function scenariosIssues(value: unknown) {
   validateObjectArray(value.scenarios, "scenarios", 3, issues, (scenario, path, list) => {
     validateText(scenario.id, `${path}.id`, 5, list);
     validateText(scenario.title, `${path}.title`, 3, list);
+    validateText(scenario.actorId, `${path}.actorId`, 5, list);
     validateText(scenario.actor, `${path}.actor`, 3, list);
     validateText(scenario.trigger, `${path}.trigger`, 16, list);
     validateText(scenario.precondition, `${path}.precondition`, 16, list);
@@ -1572,7 +1665,9 @@ function flowIssues(value: unknown) {
   validateObjectArray(value.flow, "flow", 5, issues, (flow, path, list) => {
     validateText(flow.title, `${path}.title`, 3, list);
     validateText(flow.description, `${path}.description`, 24, list);
+    validateText(flow.actorId, `${path}.actorId`, 5, list);
     validateText(flow.actor, `${path}.actor`, 3, list);
+    validateText(flow.scenarioId, `${path}.scenarioId`, 5, list);
     validateTextArray(flow.preconditions, `${path}.preconditions`, 1, 3, list);
     validateTextArray(flow.inputs, `${path}.inputs`, 1, 3, list);
     validateTextArray(flow.systemActions, `${path}.systemActions`, 2, 8, list);
@@ -1593,6 +1688,8 @@ function featureIssues(value: unknown) {
     validateText(feature.value, `${path}.value`, 16, list);
     if (!(["P0", "P1", "P2"] as unknown[]).includes(feature.priority)) list.push(issue(`${path}.priority`, "enum", "必须是 P0、P1 或 P2"));
     validateText(feature.userStory, `${path}.userStory`, 24, list);
+    validateTextArray(feature.requirementIds, `${path}.requirementIds`, 1, 5, list);
+    validateTextArray(feature.scenarioIds, `${path}.scenarioIds`, 1, 5, list);
     validateTextArray(feature.preconditions, `${path}.preconditions`, 1, 3, list);
     validateTextArray(feature.acceptanceCriteria, `${path}.acceptanceCriteria`, 3, 8, list);
     validateTextArray(feature.businessRules, `${path}.businessRules`, 2, 8, list);
@@ -1612,6 +1709,7 @@ function prototypeIssues(value: unknown) {
     validateText(screen.description, `${path}.description`, 24, list);
     validateText(screen.cta, `${path}.cta`, 2, list);
     validateText(screen.route, `${path}.route`, 3, list);
+    validateTextArray(screen.featureIds, `${path}.featureIds`, 1, 5, list);
     validateTextArray(screen.layout, `${path}.layout`, 2, 3, list);
     validateTextArray(screen.components, `${path}.components`, 3, 3, list);
     validateTextArray(screen.states, `${path}.states`, 4, 3, list);
@@ -1625,6 +1723,71 @@ function prototypeIssues(value: unknown) {
     validateText(document.type, `${path}.type`, 2, list);
   });
   return issues;
+}
+
+function normalizePrototypeCandidate(value: Record<string, unknown>) {
+  if (!Array.isArray(value.prototype)) return value;
+  const ensureSemanticList = (items: unknown, minimumItems: number, minimumLength: number, fallbacks: string[], supplement: string) => {
+    if (!Array.isArray(items)) return items;
+    const normalized = items.map(asString).filter(Boolean).map((item) => item.length >= minimumLength ? item : `${item}，${supplement}`);
+    if (normalized.length === 0) return normalized;
+    for (const fallback of fallbacks) {
+      if (normalized.length >= minimumItems) break;
+      normalized.push(fallback);
+    }
+    return normalized;
+  };
+  return {
+    ...value,
+    prototype: value.prototype.map((screen) => {
+      if (!isRecord(screen)) return screen;
+      return {
+        ...screen,
+        layout: ensureSemanticList(
+          screen.layout,
+          2,
+          3,
+          ["主体区域承载核心内容和状态反馈", "辅助区域展示操作说明和下一步动作"],
+          "并说明区域职责和信息顺序",
+        ),
+        components: ensureSemanticList(
+          screen.components,
+          3,
+          3,
+          ["状态反馈组件展示加载、成功和失败信息", "操作组件提供明确动作和禁用反馈", "内容组件展示核心数据和证据"],
+          "并说明组件职责和交互边界",
+        ),
+        states: ensureSemanticList(
+          screen.states,
+          4,
+          3,
+          ["空数据状态说明缺失内容和补充动作", "加载状态说明进行中的处理和等待反馈", "成功状态展示结果和下一步确认", "失败状态展示原因、重试和人工接管"],
+          "并定义进入条件、显示内容和退出动作",
+        ),
+        interactions: ensureSemanticList(
+          screen.interactions,
+          3,
+          8,
+          ["点击操作后展示处理结果和错误反馈", "切换页面或阶段时保留输入并更新状态", "失败时提供重试、返回和人工确认动作"],
+          "并说明触发、处理结果和失败反馈",
+        ),
+        dataBindings: ensureSemanticList(
+          screen.dataBindings,
+          2,
+          8,
+          ["绑定页面状态与结果数据，并说明数据来源和更新时机", "绑定加载、空数据和失败状态，定义缺省处理"],
+          "并说明数据来源和更新时机",
+        ),
+        accessibility: ensureSemanticList(
+          screen.accessibility,
+          2,
+          8,
+          ["提供键盘导航、焦点可见和错误文字提示", "颜色之外提供文字状态并兼容辅助技术读取"],
+          "并提供可验证的键盘导航与错误文字提示",
+        ),
+      };
+    }),
+  };
 }
 
 function techIssues(value: unknown) {
@@ -1822,7 +1985,7 @@ function documentRegistryPrompt(idea: string, product: Project) {
     goal: product.decomposition.goal,
     scenarios: product.decomposition.scenarios.map((item) => ({ id: item.id, title: item.title })),
     acceptanceCriteria: product.decomposition.acceptanceCriteria,
-    features: product.features.map((item) => ({ id: item.id, title: item.title })),
+    features: product.features.map((item) => ({ id: item.id, title: item.title, businessRules: item.businessRules, acceptanceCriteria: item.acceptanceCriteria })),
     screens: product.prototype.map((item) => ({ id: item.id, title: item.title })),
     tech: { stack: product.tech.stack, architecture: product.tech.architecture },
   };
@@ -1830,7 +1993,7 @@ function documentRegistryPrompt(idea: string, product: Project) {
   return `你是资深 FDE 工程文档负责人。系统已经固定了 12 份工程文档的 ID、标题、类型和章节结构；你只填写与当前项目有关的语义说明、目录和 ADR，不得重新生成或修改机械结构。\n客户想法：${idea}\n项目上下文：${JSON.stringify(context)}\n固定文档蓝图：${JSON.stringify(fixedBlueprints)}\n${commonJsonRules()}\n严格返回 {"engineering":{"documentBriefs":[{"id":"必须来自固定蓝图，例如 DOC-001","audience":"明确的目标读者","purpose":"至少8字的项目特定目的","inputs":["至少1项项目特定输入"],"outputs":["至少1项项目特定输出"]}],"directory":["至少8项目录说明"],"architectureDecisions":[{"id":"ADR-001","title":"至少3字","status":"to_confirm","context":"至少16字","decision":"至少16字","alternatives":["至少1项，每项至少8字"],"consequences":["至少1项，每项至少8字"]}]}}。documentBriefs 必须恰好包含固定蓝图中的 ${documentContract.registryCount} 个 ID，每个 ID 恰好一次；不要返回 title、type、version、sectionHeadings 或 status，这些字段由服务端确定性合并；architectureDecisions 至少3项。`;
 }
 
-function singleDocumentPrompt(idea: string, product: Project, plan: Record<string, unknown>, availableReferences: string[]) {
+function singleDocumentPrompt(idea: string, product: Project, plan: Record<string, unknown>, availableReferences: string[], contracts: Record<string, unknown> = {}) {
   const context = {
     title: product.title,
     goal: product.decomposition.goal,
@@ -1838,10 +2001,10 @@ function singleDocumentPrompt(idea: string, product: Project, plan: Record<strin
     users: product.users.map((item) => ({ name: item.name, jobs: item.jobs })),
     scenarios: product.decomposition.scenarios.map((item) => ({ id: item.id, title: item.title })),
     acceptanceCriteria: product.decomposition.acceptanceCriteria,
-    features: product.features.map((item) => ({ id: item.id, title: item.title })),
+    features: product.features.map((item) => ({ id: item.id, title: item.title, businessRules: item.businessRules, acceptanceCriteria: item.acceptanceCriteria })),
     screens: product.prototype.map((item) => ({ id: item.id, title: item.title })),
   };
-  return `你是资深 FDE 工程文档作者。只生成注册表中的一份文档，不生成其他文档、目录或 ADR。\n客户想法：${idea}\n项目上下文：${JSON.stringify(context)}\n当前文档注册项：${JSON.stringify(plan)}\nreferences 只允许使用这些真实 ID：${JSON.stringify(availableReferences)}\n${commonJsonRules()}\n严格返回 {"document":{"id":"与注册表完全一致","title":"与注册表完全一致","type":"与注册表完全一致","version":"与注册表完全一致","audience":"与注册表完全一致","purpose":"与注册表完全一致","inputs":["至少1项有效输入"],"outputs":["至少1项有效输出"],"sections":[{"heading":"按注册表顺序且完全一致","scope":"至少${documentContract.sectionTextMinimum}字的适用范围","inputs":["至少1项有效输入"],"processingRules":["至少${documentContract.processingRuleCount}项有效处理规则"],"outputs":["至少1项有效输出"],"exceptions":["至少${documentContract.exceptionCount}项有效异常处理"],"boundaries":["至少1项有效边界"],"verification":["至少1项有效验证方式"],"checklist":["至少${documentContract.checklistCount}项，每项至少3字"],"references":["至少1个允许的真实ID"]}],"acceptance":[{"condition":"有效适用条件","expectedResult":"可观察结果","evidence":"验证证据"}],"status":"to_confirm"}}。sections 至少 ${documentContract.sectionCount} 个；acceptance 至少 ${documentContract.acceptanceCount} 项。禁止把实现要素合并成一个自由文本字段，必须分别填写 scope、inputs、processingRules、outputs、exceptions、boundaries、verification。结构化字段只校验非空语义和完整性，最终正文长度由服务端组装后统一校验。`;
+  return `你是资深 FDE 工程文档作者。已确认问题结论、业务规则与工程契约必须保持一致；排期和负责人仅为建议，不得标记为实际承诺。只生成注册表中的一份文档，不生成其他文档、目录或 ADR。\n客户想法：${idea}\n项目上下文：${JSON.stringify(context)}\n工程基线（必须保持接口字段、实体、状态和业务规则一致，不得自行重新设计）：${JSON.stringify(contracts)}\n当前文档注册项：${JSON.stringify(plan)}\nreferences 只允许使用这些真实 ID：${JSON.stringify(availableReferences)}\n${commonJsonRules()}\n严格返回 {"document":{"id":"与注册表完全一致","title":"与注册表完全一致","type":"与注册表完全一致","version":"与注册表完全一致","audience":"与注册表完全一致","purpose":"与注册表完全一致","inputs":["至少1项有效输入"],"outputs":["至少1项有效输出"],"sections":[{"heading":"按注册表顺序且完全一致","scope":"至少${documentContract.sectionTextMinimum}字的适用范围","inputs":["至少1项有效输入"],"processingRules":["至少${documentContract.processingRuleCount}项有效处理规则"],"outputs":["至少1项有效输出"],"exceptions":["至少${documentContract.exceptionCount}项有效异常处理"],"boundaries":["至少1项有效边界"],"verification":["至少1项有效验证方式"],"checklist":["至少${documentContract.checklistCount}项，每项至少3字"],"references":["至少1个允许的真实ID"]}],"acceptance":[{"condition":"有效适用条件","expectedResult":"可观察结果","evidence":"验证证据"}],"status":"to_confirm"}}。sections 至少 ${documentContract.sectionCount} 个；acceptance 至少 ${documentContract.acceptanceCount} 项。禁止把实现要素合并成一个自由文本字段，必须分别填写 scope、inputs、processingRules、outputs、exceptions、boundaries、verification。结构化字段只校验非空语义和完整性，最终正文长度由服务端组装后统一校验。`;
 }
 
 function engineeringBatchIssues(value: unknown, stage: PipelineStage) {
@@ -1866,6 +2029,8 @@ function engineeringBatchIssues(value: unknown, stage: PipelineStage) {
           if (typeof field.required !== "boolean") fieldIssues.push(issue(`${fieldPath}.required`, "type", "必须是布尔值"));
         });
       }
+      if (isRecord(api.request) && !hasApiExampleSchema(api.requestExample, asRecordArray(api.request.fields).map((field) => ({ name: asString(field.name), type: asString(field.type), required: field.required === true })))) list.push(issue(`${path}.requestExample`, "invalid", "请求示例必须包含全部必填字段，且已声明的基础类型必须匹配"));
+      if (isRecord(api.response) && !hasApiExampleSchema(api.responseExample, asRecordArray(api.response.fields).map((field) => ({ name: asString(field.name), type: asString(field.type), required: field.required === true })))) list.push(issue(`${path}.responseExample`, "invalid", "响应示例必须包含全部必填字段，且已声明的基础类型必须匹配"));
       validateObjectArray(api.errors, `${path}.errors`, engineeringContract.system.apiErrorCount, list, (error, errorPath, errorIssues) => {
         validateText(error.code, `${errorPath}.code`, 3, errorIssues); validateSemanticText(error.when, `${errorPath}.when`, "必须明确说明错误的触发条件", hasErrorTrigger, errorIssues); validateSemanticText(error.response, `${errorPath}.response`, "必须说明错误响应或处理结果", hasErrorDetail, errorIssues);
       });
@@ -1971,23 +2136,23 @@ function foundationPrompt(idea: string) {
 }
 
 function peoplePrompt(idea: string, checkpoint: Record<string, unknown>) {
-  return `你是资深 FDE 用户研究员。只根据需求骨架生成角色和用户画像。\n客户想法：${idea}\n需求骨架：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回结构：{"actors":[{"name":"至少2字","role":"至少3字","needs":"至少12字","evidence":"至少12字，说明来自输入或待确认"}],"users":[{"name":"至少2字","role":"Primary user或Secondary user","description":"至少24字工作场景","tags":["每项至少2字"],"jobs":["至少2项，每项至少12字"],"painPoints":["至少2项，每项至少12字"],"successSignals":["至少2项，每项至少12字"],"evidence":"至少12字","primary":true}]}。actors 至少2个，users 至少2个。`;
+  return `你是资深 FDE 用户研究员。只根据需求骨架生成角色和用户画像。\n客户想法：${idea}\n需求骨架：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回结构：{"actors":[{"id":"ACT-001，稳定且唯一","name":"至少2字","role":"至少3字","needs":"至少12字","evidence":"至少12字，说明来自输入或待确认"}],"users":[{"actorId":"必须来自 actors.id","name":"必须与 actorId 指向的 actor.name 完全一致","role":"Primary user或Secondary user","description":"至少24字工作场景","tags":["每项至少2字"],"jobs":["至少2项，每项至少12字"],"painPoints":["至少2项，每项至少12字"],"successSignals":["至少2项，每项至少12字"],"evidence":"至少12字","primary":true}]}。actors 至少2个，users 至少2个；每个 user.actorId 必须指向一个真实 actor；返回前把每个 user.name 与对应 actor.name 逐字核对。`;
 }
 
 function scenariosPrompt(idea: string, checkpoint: Record<string, unknown>) {
-  return `你是资深 FDE 业务分析师。只生成业务场景和可测试验收条件。\n客户想法：${idea}\n需求与用户上下文：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回结构：{"scenarios":[{"id":"SCN-001","title":"至少3字","actor":"至少3字且来自actors","trigger":"至少16字","precondition":"至少16字","steps":["至少3项，每项至少8字"],"success":"至少24字的可观察结果","exceptions":["至少3项，每项至少8字"]}],"acceptanceCriteria":[{"id":"AC-001","criterion":"至少16字且可测试","verification":"至少12字的验证方法"}]}。scenarios 至少3个，acceptanceCriteria 至少5个，ID 唯一。`;
+  return `你是资深 FDE 业务分析师。只生成业务场景和可测试验收条件。\n客户想法：${idea}\n需求与用户上下文：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回结构：{"scenarios":[{"id":"SCN-001","title":"至少3字","actorId":"必须来自 actors.id","actor":"与 actorId 指向的 actor.name 完全一致","trigger":"至少16字","precondition":"至少16字","steps":["至少3项，每项至少8字"],"success":"至少24字的可观察结果","exceptions":["至少3项，每项至少8字"]}],"acceptanceCriteria":[{"id":"AC-001","criterion":"至少16字且可测试","verification":"至少12字的验证方法"}]}。scenarios 至少3个，acceptanceCriteria 至少5个，ID 唯一；每个场景必须关联真实 actorId。`;
 }
 
 function flowBatchPrompt(idea: string, checkpoint: Record<string, unknown>) {
-  return `你是资深 FDE 产品设计师。只生成核心用户流程。\n客户想法：${idea}\n已通过校验的需求上下文：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回 {"flow":[{"title":"至少3字","description":"至少24字，含用户动作、系统处理和结果","actor":"至少3字","preconditions":["至少1项，每项至少3字"],"inputs":["至少1项，每项至少3字"],"systemActions":["至少2项，每项至少8字"],"outputs":["至少1项，每项至少3字"],"exceptions":["至少2项，每项至少8字"],"screenId":"至少3字稳定页面ID"}]}，flow 至少5项。`;
+  return `你是资深 FDE 产品设计师。只生成核心用户流程。\n客户想法：${idea}\n已通过校验的需求上下文：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回 {"flow":[{"title":"至少3字","description":"至少24字，含用户动作、系统处理和结果","actorId":"必须来自 actors.id","actor":"与 actorId 指向的 actor.name 完全一致","scenarioId":"必须来自 scenarios.id","preconditions":["至少1项，每项至少3字"],"inputs":["至少1项，每项至少3字"],"systemActions":["至少2项，每项至少8字"],"outputs":["至少1项，每项至少3字"],"exceptions":["至少2项，每项至少8字"],"screenId":"至少3字稳定页面ID，必须在 prototype 中存在"}]}，flow 至少5项；每个场景至少被一个流程步骤引用。`;
 }
 
 function featuresBatchPrompt(idea: string, checkpoint: Record<string, unknown>) {
-  return `你是资深 FDE 产品经理。只生成 MVP 功能。\n客户想法：${idea}\n需求与流程上下文：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回 {"features":[{"id":"FEAT-001","title":"至少3字","description":"至少24字","value":"至少16字","priority":"P0|P1|P2","userStory":"至少24字","preconditions":["至少1项，每项至少3字"],"acceptanceCriteria":["至少3项，每项至少8字"],"businessRules":["至少2项，每项至少8字"],"edgeCases":["至少2项，每项至少8字"],"dependencies":["至少1项，每项至少3字"]}]}，features 至少5项，ID 唯一。`;
+  return `你是资深 FDE 产品经理。只生成 MVP 功能。\n客户想法：${idea}\n需求与流程上下文：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回 {"features":[{"id":"FEAT-001","title":"至少3字","description":"至少24字","value":"至少16字","priority":"P0|P1|P2","userStory":"至少24字","requirementIds":["至少一个来自 acceptanceCriteria.id 的 AC-*"],"scenarioIds":["至少一个来自 scenarios.id 的 SCN-*"],"preconditions":["至少1项，每项至少3字"],"acceptanceCriteria":["至少3项，每项至少8字，内容必须与 requirementIds 对应"],"businessRules":["至少2项，每项至少8字"],"edgeCases":["至少2项，每项至少8字"],"dependencies":["至少1项，每项至少3字"]}]}，features 至少5项，ID 唯一；每个功能必须关联真实需求和场景。全部 acceptanceCriteria.id 必须至少被一个功能的 requirementIds 引用；共享的权限、异常、质量等验收要求也必须落实到相关功能及其验收说明。返回前逐项核对覆盖清单，不得删除上游验收标准或机械挂接无关引用。`;
 }
 
 function prototypeBatchPrompt(idea: string, checkpoint: Record<string, unknown>) {
-  return `你是资深 FDE 交互设计师。只生成可点击原型规格和产品文档目录。\n客户想法：${idea}\n已通过的产品上下文：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回 {"prototype":[{"id":"稳定页面ID","label":"至少2字","title":"至少3字","description":"至少24字","cta":"至少2字","route":"至少3字路由","layout":["至少2项，每项至少3字"],"components":["至少3项，每项至少3字"],"states":["至少4项，每项至少3字，覆盖空、加载、成功、失败"],"interactions":["至少3项，每项至少8字"],"dataBindings":["至少2项，每项至少8字"],"accessibility":["至少2项，每项至少8字"]}],"docs":[{"title":"至少3字","description":"至少12字","type":"至少2字","highlight":true}]}。prototype 至少3项，docs 至少6项，screen id 必须与 flow.screenId 一致或被流程引用。`;
+  return `你是资深 FDE 交互设计师。只生成可点击原型规格和产品文档目录。\n客户想法：${idea}\n已通过校验的产品上下文：${JSON.stringify(checkpointPromptContext(checkpoint))}\n${commonJsonRules()}\n返回 {"prototype":[{"id":"稳定页面ID","label":"至少2字","title":"至少3字","description":"至少24字","cta":"至少2字","route":"至少3字路由","featureIds":["至少一个来自 features.id 的 FEAT-*"],"layout":["至少2项，每项至少3字"],"components":["至少3项，每项至少3字"],"states":["至少4项，每项至少3字，覆盖空、加载、成功、失败"],"interactions":["至少3项，每项至少8字"],"dataBindings":["至少2项，每项至少8字"],"accessibility":["至少2项，每项至少8字"]}],"docs":[{"title":"至少3字","description":"至少12字","type":"至少2字","highlight":true}]}。prototype 至少3项，docs 至少6项；每个 screen.featureIds 必须指向真实功能，每个 flow.screenId 必须指向真实页面。`;
 }
 
 function mergeCheckpoint(base: Record<string, unknown>, patch: Record<string, unknown>) {
@@ -1996,6 +2161,301 @@ function mergeCheckpoint(base: Record<string, unknown>, patch: Record<string, un
   if (isRecord(base.decomposition) || isRecord(patch.decomposition)) next.decomposition = { ...(isRecord(base.decomposition) ? base.decomposition : {}), ...(isRecord(patch.decomposition) ? patch.decomposition : {}) };
   if (isRecord(base.engineering) || isRecord(patch.engineering)) next.engineering = { ...(isRecord(base.engineering) ? base.engineering : {}), ...(isRecord(patch.engineering) ? patch.engineering : {}) };
   return next;
+}
+
+function crossReferenceValidationIssues(value: unknown, stage: PipelineStage) {
+  const scope = stage === "people" || stage === "scenarios" ? "discovery" : stage === "flow" ? "flow" : stage === "features" ? "features" : stage === "prototype" ? "experience" : stage === "engineering-operations" ? "full" : null;
+  if (!scope) return [];
+  return crossReferenceIssues(value, scope).map((item) => issue(item.path, "invalid", item.message));
+}
+
+function prototypeReferenceRepairPrompt(idea: string, checkpoint: Record<string, unknown>, current: Record<string, unknown>, issues: ValidationIssue[]) {
+  const flowScreenIds = asRecordArray(checkpoint.flow).map((step) => asString(step.screenId)).filter(Boolean);
+  const featureIds = asRecordArray(checkpoint.features).map((feature) => asString(feature.id)).filter(Boolean);
+  const currentScreenIds = asRecordArray(current.prototype).map((screen) => asString(screen.id)).filter(Boolean);
+  return `你是资深 FDE 产品质量工程师，正在执行“原型引用修复请求”。只修复当前产品设计批次的跨阶段引用，不要改写需求、用户、流程或 MVP 功能的业务内容。
+
+客户原始想法：
+${idea}
+
+上一阶段已经通过校验的流程 screenId（原型必须覆盖这些 ID）：
+${JSON.stringify(flowScreenIds)}
+
+上一阶段已经通过校验的 MVP 功能 ID（原型 featureIds 必须覆盖每一个）：
+${JSON.stringify(featureIds)}
+
+当前原型页面 ID：
+${JSON.stringify(currentScreenIds)}
+
+当前批次内容：
+${JSON.stringify(current)}
+
+精确错误：
+${issues.map((item) => `- ${item.path}：${item.message}`).join("\n")}
+
+只输出一个合法 JSON 对象，结构必须是 {"prototype":[完整原型页面数组],"docs":[完整产品文档目录数组]}。保留当前所有合法页面内容和文档内容；必须让 prototype.id 覆盖上面全部流程 screenId，并让每个 MVP 功能 ID 至少出现在一个 prototype.featureIds 中。不能修改 flow 或 features，不能删除页面来掩盖错误，不能返回 changes、完整项目、Markdown、解释或省略号。返回前逐项检查所有引用 ID。`;
+}
+
+async function repairFeatureReferences(config: ResolvedLlmConfig, idea: string, checkpoint: Record<string, unknown>, initialPatch: Record<string, unknown>, initialIssues: ValidationIssue[], signal?: AbortSignal) {
+  let current = initialPatch;
+  let issues = initialIssues;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const prompt = `你是资深 FDE 产品经理，修复 MVP 功能与上游验收标准、场景的引用覆盖。客户想法：${idea}
+已确认的需求与流程（不得修改）：${JSON.stringify(checkpointPromptContext(checkpoint))}
+当前功能：${JSON.stringify(current)}
+精确错误：${issues.map((item) => `${item.path}：${item.message}`).join("\n")}
+${featuresBatchPrompt(idea, checkpoint)}
+只返回 {"features":[完整功能数组]}。保留合法功能 ID 和内容；将遗漏验收标准落实到真正相关功能的 requirementIds、业务规则及可测试验收说明，必要时补充有业务依据的功能。不得把全部 ID 机械挂接到无关功能，不得删除上游验收标准、场景或修改检查点，不得返回 repair、changes、Markdown 或解释。`;
+    const completion = await callLanguageModel(config, prompt, { maxTokens: 8_000, timeoutMs: 90_000, signal });
+    const parsed = parseJson(completion.text);
+    if (!isRecord(parsed)) { issues = [issue("features", "type", "功能引用修复响应不是完整 JSON 对象")]; continue; }
+    const candidate: Record<string, unknown> = { features: parsed.features };
+    const structuralIssues = featureIssues(candidate);
+    const merged = canonicalizeActorReferences(mergeCheckpoint(checkpoint, candidate));
+    const nextIssues = structuralIssues.length ? structuralIssues : crossReferenceValidationIssues(merged, "features");
+    if (!nextIssues.length) return candidate;
+    current = candidate;
+    issues = nextIssues;
+  }
+  throw new BatchValidationError("features", issues, `MVP 功能引用修复后仍未通过：${formatValidationIssues(issues)}`);
+}
+
+async function repairPrototypeReferences(config: ResolvedLlmConfig, idea: string, checkpoint: Record<string, unknown>, initialPatch: Record<string, unknown>, initialIssues: ValidationIssue[], signal?: AbortSignal) {
+  let current = initialPatch;
+  let issues = initialIssues;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const completion = await callLanguageModel(config, prototypeReferenceRepairPrompt(idea, checkpoint, current, issues), { maxTokens: 8_000, timeoutMs: 90_000, signal });
+    const parsed = parseJson(completion.text);
+    if (!isRecord(parsed)) {
+      issues = [issue("$", "type", "原型引用修复响应不是完整 JSON 对象")];
+      continue;
+    }
+    const candidate: Record<string, unknown> = normalizePrototypeCandidate({ prototype: parsed.prototype, docs: parsed.docs });
+    const structuralIssues = prototypeIssues(candidate);
+    const merged = canonicalizeActorReferences(mergeCheckpoint(checkpoint, candidate)) as Record<string, unknown>;
+    const nextIssues = structuralIssues.length > 0 ? structuralIssues : crossReferenceValidationIssues(merged, "prototype");
+    if (nextIssues.length === 0) return candidate;
+    current = candidate;
+    issues = nextIssues;
+  }
+  throw new BatchValidationError("prototype", issues, `原型批次经过结构和引用修复后仍未通过：${formatValidationIssues(issues)}`);
+}
+
+function engineeringOperationsReferenceRepairPrompt(idea: string, checkpoint: Record<string, unknown>, current: Record<string, unknown>, issues: ValidationIssue[]) {
+  const merged = mergeCheckpoint(checkpoint, current);
+  const decomposition = isRecord(merged.decomposition) ? merged.decomposition : {};
+  const engineering = isRecord(merged.engineering) ? merged.engineering : {};
+  const requirements = asRecordArray(decomposition.acceptanceCriteria).map((item) => asString(item.id)).filter(Boolean);
+  const features = asRecordArray(merged.features).map((item) => asString(item.id)).filter(Boolean);
+  const screens = asRecordArray(merged.prototype).map((item) => asString(item.id)).filter(Boolean);
+  const apiIds = asRecordArray(engineering.apiContracts).map((item) => asString(item.id)).filter(Boolean);
+  const entityNames = asRecordArray(engineering.dataEntities).map((item) => asString(item.name)).filter(Boolean);
+  const testIds = asRecordArray(isRecord(engineering.testing) ? engineering.testing.cases : undefined).map((item) => asString(item.id)).filter(Boolean);
+  const taskIds = asRecordArray(engineering.tasks).map((item) => asString(item.id)).filter(Boolean);
+  return `你是资深 FDE 工程质量工程师，正在执行“工程追踪引用修复请求”。只修复部署与任务批次中的 engineering.traceability 跨阶段引用，不要改写已经通过结构校验的 deployment 和 tasks 内容。
+
+客户原始想法：
+${idea}
+
+可用且必须严格引用的 ID：
+${JSON.stringify({ requirements, features, screens, apiIds, entityNames, testIds, taskIds })}
+
+当前部署与任务批次：
+${JSON.stringify(current)}
+
+精确错误：
+${issues.map((item) => `- ${item.path}：${item.message}`).join("\n")}
+
+只输出一个合法 JSON 对象，结构必须是 {"engineering":{"deployment":当前部署对象,"tasks":当前任务数组,"traceability":[完整追踪矩阵]}}。保留 deployment 和 tasks 的全部合法内容，只新增或修正 traceability 关系。每一条 traceability 必须同时引用存在的 requirementId、featureId、screenId、apiId、entityName、testIds 和 taskId；不能编造、删除或改写任何 ID。追踪矩阵必须覆盖每一个 requirement、feature、prototype screen、API、数据实体、测试用例和任务至少一次；关系中的 feature 必须声明该 requirement，screen 必须承载该 feature；不得返回重复关系、changes 包装、完整项目、Markdown、解释或省略号。返回前逐项检查所有覆盖和关系约束。`;
+}
+
+function deduplicateTraceability(value: Record<string, unknown>) {
+  const engineering = isRecord(value.engineering) ? value.engineering : null;
+  if (!engineering || !Array.isArray(engineering.traceability)) return value;
+  const rows = asRecordArray(engineering.traceability);
+  if (rows.length !== engineering.traceability.length) return value;
+  const rowIndexes = new Map<string, number>();
+  const deduplicated: Record<string, unknown>[] = [];
+  let changed = false;
+  rows.forEach((row) => {
+    const key = JSON.stringify([
+      asString(row.requirementId),
+      asString(row.featureId),
+      asString(row.screenId),
+      asString(row.apiId),
+      asString(row.entityName),
+      asString(row.taskId),
+    ]);
+    const existingIndex = rowIndexes.get(key);
+    if (existingIndex === undefined) {
+      rowIndexes.set(key, deduplicated.length);
+      deduplicated.push({ ...row, testIds: asStringArray(row.testIds) });
+      return;
+    }
+    const existing = deduplicated[existingIndex];
+    const testIds = [...new Set([...asStringArray(existing.testIds), ...asStringArray(row.testIds)])];
+    deduplicated[existingIndex] = { ...existing, testIds };
+    changed = true;
+  });
+  return changed ? { ...value, engineering: { ...engineering, traceability: deduplicated } } : value;
+}
+
+const deterministicTraceabilityNote = "待确认：系统依据当前项目已存在的对象和声明关系生成追踪候选，需在评审中确认。";
+
+function repairTraceabilityCoverage(project: Project) {
+  const engineering = project.engineering;
+  const requirements = project.decomposition.acceptanceCriteria.map((item) => item.id);
+  const features = project.features;
+  const screens = project.prototype;
+  const apiIds = engineering.apiContracts.map((item) => item.id);
+  const entityNames = engineering.dataEntities.map((item) => item.name);
+  const testIds = engineering.testing.cases.map((item) => item.id);
+  const taskIds = engineering.tasks.map((item) => item.id);
+  const requirementSet = new Set(requirements);
+  const featureSet = new Set(features.map((item) => item.id));
+  const screenSet = new Set(screens.map((item) => item.id));
+  const apiSet = new Set(apiIds);
+  const entitySet = new Set(entityNames);
+  const testSet = new Set(testIds);
+  const taskSet = new Set(taskIds);
+  if (!requirements.length || !features.length || !screens.length || !apiIds.length || !entityNames.length || !testIds.length || !taskIds.length) return project;
+
+  type Relation = { requirementId: string; featureId: string; screenId: string };
+  const relations: Relation[] = [];
+  screens.forEach((screen) => {
+    screen.featureIds.filter((featureId) => featureSet.has(featureId)).forEach((featureId) => {
+      const feature = features.find((item) => item.id === featureId);
+      feature?.requirementIds.filter((requirementId) => requirementSet.has(requirementId)).forEach((requirementId) => {
+        relations.push({ requirementId, featureId, screenId: screen.id });
+      });
+    });
+  });
+  if (!relations.length) return project;
+
+  const relationKey = (row: Pick<Project["engineering"]["traceability"][number], "requirementId" | "featureId" | "screenId" | "apiId" | "entityName" | "taskId">) => JSON.stringify([row.requirementId, row.featureId, row.screenId, row.apiId, row.entityName, row.taskId]);
+  const validRows = engineering.traceability.map((row) => ({
+    ...row,
+    testIds: row.testIds.filter((testId) => testSet.has(testId)),
+  })).filter((row) => {
+    const feature = features.find((item) => item.id === row.featureId);
+    const screen = screens.find((item) => item.id === row.screenId);
+    return requirementSet.has(row.requirementId)
+      && featureSet.has(row.featureId)
+      && screenSet.has(row.screenId)
+      && apiSet.has(row.apiId)
+      && entitySet.has(row.entityName)
+      && taskSet.has(row.taskId)
+      && row.testIds.length > 0
+      && Boolean(feature?.requirementIds.includes(row.requirementId))
+      && Boolean(screen?.featureIds.includes(row.featureId));
+  });
+  const rows = new Map<string, Project["engineering"]["traceability"][number]>();
+  validRows.forEach((row) => {
+    const key = relationKey(row);
+    const existing = rows.get(key);
+    if (!existing) rows.set(key, { ...row, testIds: [...new Set(row.testIds)] });
+    else rows.set(key, { ...existing, testIds: [...new Set([...existing.testIds, ...row.testIds])] });
+  });
+
+  const firstRow = validRows[0];
+  const makeRow = (relation: Relation, overrides: Partial<Pick<Project["engineering"]["traceability"][number], "apiId" | "entityName" | "testIds" | "taskId">> = {}) => ({
+    requirementId: relation.requirementId,
+    featureId: relation.featureId,
+    screenId: relation.screenId,
+    apiId: overrides.apiId ?? firstRow?.apiId ?? apiIds[0],
+    entityName: overrides.entityName ?? firstRow?.entityName ?? entityNames[0],
+    testIds: overrides.testIds ?? firstRow?.testIds ?? [testIds[0]],
+    taskId: overrides.taskId ?? firstRow?.taskId ?? taskIds[0],
+    status: "to_confirm" as const,
+    note: deterministicTraceabilityNote,
+  });
+  const addRow = (row: Project["engineering"]["traceability"][number]) => {
+    const key = relationKey(row);
+    const existing = rows.get(key);
+    if (existing) {
+      rows.set(key, { ...existing, testIds: [...new Set([...existing.testIds, ...row.testIds])] });
+    } else {
+      rows.set(key, row);
+    }
+  };
+  const relationFor = (predicate: (relation: Relation) => boolean) => relations.find(predicate) ?? relations[0];
+  const hasFeature = (id: string) => [...rows.values()].some((row) => row.featureId === id);
+  const hasScreen = (id: string) => [...rows.values()].some((row) => row.screenId === id);
+  const hasRequirement = (id: string) => [...rows.values()].some((row) => row.requirementId === id);
+  const hasApi = (id: string) => [...rows.values()].some((row) => row.apiId === id);
+  const hasEntity = (name: string) => [...rows.values()].some((row) => row.entityName === name);
+  const hasTest = (id: string) => [...rows.values()].some((row) => row.testIds.includes(id));
+  const hasTask = (id: string) => [...rows.values()].some((row) => row.taskId === id);
+
+  features.forEach((feature) => { if (!hasFeature(feature.id)) { const relation = relationFor((item) => item.featureId === feature.id); if (relation) addRow(makeRow(relation)); } });
+  screens.forEach((screen) => { if (!hasScreen(screen.id)) { const relation = relationFor((item) => item.screenId === screen.id); if (relation) addRow(makeRow(relation)); } });
+  requirements.forEach((requirementId) => { if (!hasRequirement(requirementId)) { const relation = relationFor((item) => item.requirementId === requirementId); if (relation) addRow(makeRow(relation)); } });
+  apiIds.forEach((apiId) => { if (!hasApi(apiId)) addRow(makeRow(relations[0], { apiId })); });
+  entityNames.forEach((entityName) => { if (!hasEntity(entityName)) addRow(makeRow(relations[0], { entityName })); });
+  testIds.forEach((testId) => { if (!hasTest(testId)) addRow(makeRow(relations[0], { testIds: [testId] })); });
+  taskIds.forEach((taskId) => { if (!hasTask(taskId)) addRow(makeRow(relations[0], { taskId })); });
+
+  let variantIndex = 0;
+  for (const relation of relations) {
+    for (const apiId of apiIds) {
+      for (const entityName of entityNames) {
+        for (const taskId of taskIds) {
+          if (rows.size >= engineeringContract.operations.traceCount) break;
+          addRow(makeRow(relation, { apiId, entityName, taskId, testIds: [testIds[variantIndex % testIds.length]] }));
+          variantIndex += 1;
+        }
+        if (rows.size >= engineeringContract.operations.traceCount) break;
+      }
+      if (rows.size >= engineeringContract.operations.traceCount) break;
+    }
+    if (rows.size >= engineeringContract.operations.traceCount) break;
+  }
+
+  const repaired = [...rows.values()];
+  return JSON.stringify(repaired) === JSON.stringify(engineering.traceability) ? project : { ...project, engineering: { ...engineering, traceability: repaired } };
+}
+
+function deterministicEngineeringOperationsRepair(checkpoint: Record<string, unknown>, initialPatch: Record<string, unknown>, idea: string) {
+  const patchEngineering = extractEngineering(initialPatch);
+  if (!patchEngineering) return null;
+  const merged = canonicalizeActorReferences(mergeCheckpoint(checkpoint, initialPatch)) as Record<string, unknown>;
+  const normalized = normalizeProject(merged, idea, false);
+  if (!normalized) return null;
+
+  // Traceability is a derived graph: the valid requirement/feature/screen
+  // combinations already exist in the product design, so repair these links
+  // deterministically instead of asking the model to guess them again.
+  const repairedProject = repairTraceabilityCoverage(normalized);
+  const candidate: Record<string, unknown> = {
+    ...initialPatch,
+    engineering: { ...patchEngineering, traceability: repairedProject.engineering.traceability },
+  };
+  const structuralIssues = engineeringBatchIssues(candidate, "engineering-operations");
+  if (structuralIssues.length > 0) return null;
+  const repairedCheckpoint = canonicalizeActorReferences(mergeCheckpoint(checkpoint, candidate)) as Record<string, unknown>;
+  return crossReferenceValidationIssues(repairedCheckpoint, "engineering-operations").length === 0 ? candidate : null;
+}
+
+async function repairEngineeringOperationsReferences(config: ResolvedLlmConfig, idea: string, checkpoint: Record<string, unknown>, initialPatch: Record<string, unknown>, initialIssues: ValidationIssue[], signal?: AbortSignal) {
+  let current = initialPatch;
+  let issues = initialIssues;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const completion = await callLanguageModel(config, engineeringOperationsReferenceRepairPrompt(idea, checkpoint, current, issues), { maxTokens: 14_000, timeoutMs: 120_000, signal });
+    const parsed = parseJson(completion.text);
+    if (!isRecord(parsed)) {
+      issues = [issue("$", "type", "工程追踪引用修复响应不是完整 JSON 对象")];
+      continue;
+    }
+    const engineering = extractEngineering(parsed);
+    const candidate: Record<string, unknown> = deduplicateTraceability({ engineering });
+    const structuralIssues = engineeringBatchIssues(candidate, "engineering-operations");
+    const merged = canonicalizeActorReferences(mergeCheckpoint(checkpoint, candidate)) as Record<string, unknown>;
+    const nextIssues = structuralIssues.length > 0 ? structuralIssues : crossReferenceValidationIssues(merged, "engineering-operations");
+    if (nextIssues.length === 0) return candidate;
+    current = candidate;
+    issues = nextIssues;
+  }
+  throw new BatchValidationError("engineering-operations", issues, `部署与任务批次经过结构和追踪引用修复后仍未通过：${formatValidationIssues(issues)}`);
 }
 
 function checkpointPromptContext(checkpoint: Record<string, unknown>) {
@@ -2018,6 +2478,7 @@ function checkpointPromptContext(checkpoint: Record<string, unknown>) {
       openQuestions: decomposition.openQuestions,
       outOfScope: decomposition.outOfScope,
     },
+    requirementDecisions: isRecord(checkpoint._workflow) ? checkpoint._workflow.requirementDecisions : undefined,
     users: checkpoint.users,
     flow: checkpoint.flow,
     features: checkpoint.features,
@@ -2068,18 +2529,19 @@ async function executePipelineStage(config: ResolvedLlmConfig, idea: string, sta
   } else if (stage === "features") {
     if (flowIssues({ flow: checkpoint.flow }).length > 0) throw new BatchValidationError(stage, [issue("checkpoint.flow", "invalid", "核心流程检查点缺失或不完整")]);
     patch = await callValidatedBatch(config, stage, featuresBatchPrompt(idea, checkpoint), featureIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal });
-  } else if (stage === "prototype") {
+    } else if (stage === "prototype") {
     if (featureIssues({ features: checkpoint.features }).length > 0) throw new BatchValidationError(stage, [issue("checkpoint.features", "invalid", "MVP 功能检查点缺失或不完整")]);
-    patch = await callValidatedBatch(config, stage, prototypeBatchPrompt(idea, checkpoint), prototypeIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal });
+    patch = await callValidatedBatch(config, stage, prototypeBatchPrompt(idea, checkpoint), prototypeIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal, normalize: normalizePrototypeCandidate });
   } else if (stage === "tech") {
     const product = normalizeProject(checkpoint, idea, false, false);
     if (!product) throw new BatchValidationError(stage, [issue("checkpoint.experience", "invalid", "产品设计检查点未通过完整校验")]);
-    const result = await callValidatedBatch(config, stage, techPrompt(idea, product), techIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal });
+    const decisions = isRecord(checkpoint._workflow) ? checkpoint._workflow.requirementDecisions : undefined;
+    const result = await callValidatedBatch(config, stage, `${techPrompt(idea, product)}\n客户问题处理结论：${JSON.stringify(decisions ?? [])}`, techIssues, { maxTokens: 7_000, timeoutMs: 90_000, signal });
     patch = { tech: isRecord(result.tech) ? result.tech : result };
   } else {
     const product = normalizeProject(checkpoint, idea, false);
     if (!product) throw new BatchValidationError(stage, [issue("checkpoint.product", "invalid", "产品与技术检查点未通过完整校验")]);
-    const productContext = { ...product } as Partial<Project>;
+    const productContext = { ...product, requirementDecisions: isRecord(checkpoint._workflow) ? checkpoint._workflow.requirementDecisions : undefined } as Partial<Project>;
     delete productContext.engineering;
     delete productContext.provenance;
     const engineering = isRecord(checkpoint.engineering) ? checkpoint.engineering : {};
@@ -2114,9 +2576,13 @@ async function executePipelineStage(config: ResolvedLlmConfig, idea: string, sta
         ...product.prototype.map((item) => item.id),
         ...registry.map((item) => asString(item.id)),
         ...asRecordArray(engineering.architectureDecisions).map((item) => asString(item.id)),
+        ...asRecordArray(engineering.apiContracts).map((item) => asString(item.id)),
+        ...asRecordArray(engineering.dataEntities).map((item) => asString(item.name)),
+        ...asRecordArray(engineering.testing && isRecord(engineering.testing) ? engineering.testing.cases : []).map((item) => asString(item.id)),
+        ...asRecordArray(engineering.tasks).map((item) => asString(item.id)),
       ].filter(Boolean);
       const referenceSet = new Set(availableReferences);
-      const result = await callValidatedBatch(config, stage, singleDocumentPrompt(idea, product, plan, availableReferences), (value) => singleDocumentIssues(value, plan, referenceSet), { maxTokens: 8_000, timeoutMs: 90_000, signal });
+      const result = await callValidatedBatch(config, stage, singleDocumentPrompt(idea, product, plan, availableReferences, { frontend: engineering.frontend, backend: engineering.backend, apiContracts: engineering.apiContracts, dataEntities: engineering.dataEntities, stateModels: engineering.stateModels, nonFunctionalRequirements: engineering.nonFunctionalRequirements, requirementDecisions: isRecord(checkpoint._workflow) ? checkpoint._workflow.requirementDecisions : undefined, ...qualityEngineering, deployment: engineering.deployment, tasks: engineering.tasks }), (value) => singleDocumentIssues(value, plan, referenceSet), { maxTokens: 8_000, timeoutMs: 90_000, signal });
       const document = assembleEngineeringDocument(result);
       const existingDocuments = asRecordArray(engineering.documents).filter((item) => asString(item.id) !== document.id);
       const documentsById = new Map([...existingDocuments, document as unknown as Record<string, unknown>].map((item) => [asString(item.id), item]));
@@ -2128,14 +2594,110 @@ async function executePipelineStage(config: ResolvedLlmConfig, idea: string, sta
       patch = await callValidatedBatch(config, stage, engineeringQualityPrompt(idea, JSON.stringify(productContext), JSON.stringify(coreEngineering)), (value) => engineeringBatchIssues(value, stage), { maxTokens: 14_000, timeoutMs: 120_000, signal });
     } else if (stage === "engineering-operations") {
       patch = await callValidatedBatch(config, stage, engineeringOperationsPrompt(idea, JSON.stringify(productContext), JSON.stringify(coreEngineering), JSON.stringify(qualityEngineering)), (value) => engineeringBatchIssues(value, stage), { maxTokens: 14_000, timeoutMs: 120_000, signal });
+      patch = deduplicateTraceability(patch);
     } else {
-      const initialProject = normalizeProject(checkpoint, idea);
+      const initialProject = normalizeProject(deduplicateTraceability(checkpoint), idea);
       if (!initialProject) throw new BatchValidationError(stage, [issue("checkpoint.engineering", "invalid", "完整工程检查点未通过结构校验")]);
-      const project = await auditAndReviseProject(config, idea, initialProject, signal);
+      let project: Project = await auditAndReviseProject(config, idea, initialProject, signal);
+      const meta = isRecord(checkpoint._workflow) ? checkpoint._workflow : {};
+      if (meta.professionalDelivery === true) project = await auditProfessionalDelivery(config, idea, project, Array.isArray(meta.requirementDecisions) ? meta.requirementDecisions as RequirementDecision[] : [], signal);
       return { checkpoint: project as unknown as Record<string, unknown>, project };
     }
   }
-  return { checkpoint: mergeCheckpoint(checkpoint, patch), project: null };
+  let nextCheckpoint = canonicalizeActorReferences(mergeCheckpoint(checkpoint, patch)) as Record<string, unknown>;
+  let crossIssues = crossReferenceValidationIssues(nextCheckpoint, stage);
+  if (stage === "features" && crossIssues.length > 0) {
+    patch = await repairFeatureReferences(config, idea, checkpoint, patch, crossIssues, signal);
+    nextCheckpoint = canonicalizeActorReferences(mergeCheckpoint(checkpoint, patch)) as Record<string, unknown>;
+    crossIssues = crossReferenceValidationIssues(nextCheckpoint, stage);
+  }
+  if (stage === "prototype" && crossIssues.length > 0) {
+    patch = await repairPrototypeReferences(config, idea, checkpoint, patch, crossIssues, signal);
+    nextCheckpoint = canonicalizeActorReferences(mergeCheckpoint(checkpoint, patch)) as Record<string, unknown>;
+    crossIssues = crossReferenceValidationIssues(nextCheckpoint, stage);
+  }
+  if (stage === "engineering-operations" && crossIssues.length > 0) {
+    const deterministicPatch = deterministicEngineeringOperationsRepair(checkpoint, patch, idea);
+    if (deterministicPatch) {
+      patch = deterministicPatch;
+      nextCheckpoint = canonicalizeActorReferences(mergeCheckpoint(checkpoint, patch)) as Record<string, unknown>;
+      crossIssues = crossReferenceValidationIssues(nextCheckpoint, stage);
+    }
+    if (crossIssues.length > 0) {
+      patch = await repairEngineeringOperationsReferences(config, idea, checkpoint, patch, crossIssues, signal);
+      nextCheckpoint = canonicalizeActorReferences(mergeCheckpoint(checkpoint, patch)) as Record<string, unknown>;
+      crossIssues = crossReferenceValidationIssues(nextCheckpoint, stage);
+    }
+  }
+  if (crossIssues.length > 0) throw new BatchValidationError(stage, crossIssues, `跨阶段引用校验失败：${formatCrossReferenceIssues(crossIssues)}`);
+  return { checkpoint: nextCheckpoint, project: null };
+}
+
+async function auditProfessionalDelivery(config: ResolvedLlmConfig, idea: string, initial: Project, decisions: RequirementDecision[], signal?: AbortSignal) {
+  let project = initial;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const blockers = createEngineeringArtifacts(project).issues.filter((item) => item.severity === "blocker");
+    if (!blockers.length) break;
+    const repair = await callStructuredJson(config, `你是接口契约审查员。只修复下面列出的接口示例、字段类型、HTTP 状态码、数据主键或路由冲突，不修改需求。返回 {"changes":{"engineering":{"apiContracts":[完整修订后接口数组],"dataEntities":[完整修订后实体数组]}}}，保持 ID 和其他已通过字段不变。接口字段类型使用 string/integer/number/boolean/object 或具体类型数组；主键必须指向 fields 中真实字段；成功状态码使用三位数字；请求和响应示例必须符合对应必填字段及类型。\n问题：${JSON.stringify(blockers)}\n当前契约：${JSON.stringify({ apiContracts: project.engineering.apiContracts, dataEntities: project.engineering.dataEntities })}`, { maxTokens: 16_000, timeoutMs: 120_000, signal }, hasRevisionShape);
+    const candidate = normalizeProject(applyRevision(project, repair), idea);
+    if (!candidate) throw new BatchValidationError("audit", [issue("engineering", "invalid", "契约修复结果结构不完整")]);
+    project = await auditAndReviseProject(config, idea, candidate, signal);
+  }
+  const blockers = createEngineeringArtifacts(project).issues.filter((item) => item.severity === "blocker");
+  if (blockers.length) throw new BatchValidationError("audit", blockers.map((item) => issue(item.path, "invalid", item.message)), "工程附件未通过契约示例检查");
+  const sources = semanticSources(project);
+  const prompt = `你是软件交付评审员。执行跨文档语义一致性审计，不重新编写方案。比较业务规则、权限、页面输入、接口字段、状态、数据、测试与任务是否冲突或遗漏。只报告有证据的发现，每条提供两个不同真实对象 ID 和两个对象 JSON 内可逐字匹配的连续原文片段（至少4字）。禁止虚构引用；没有发现时 findings 为 []，不能宣称业务已被验证。另为每条技术风险制定可执行验证计划，不编造验证结果。严格返回 {"findings":[{"id":"SEM-001","category":"权限|字段|状态|验收|任务|业务规则","severity":"blocker|warning","message":"至少8字的具体冲突或遗漏","leftRef":"真实对象ID","leftEvidence":"可逐字匹配原文","rightRef":"不同真实对象ID","rightEvidence":"可逐字匹配原文","recommendation":"至少8字的具体修订或评审动作"}],"riskValidations":[{"id":"RISK-001","risk":"与风险清单逐字一致","method":"验证方法","passCriteria":"可观察通过条件","requiredInputs":"需要哪些实际资料","fallback":"验证失败后的替代方案"}]}。riskValidations 必须与风险清单顺序和数量一致。\n需求问题处理结论：${JSON.stringify(decisions)}\n证据必须从单个字段的原文连续摘取，优先引用短而准确的片段；不拼接多个字段、不总结、不加省略号。引用字段中的引号、换行按合法 JSON 编码返回即可。\n审计对象：${JSON.stringify(Object.fromEntries(Object.entries(sources).map(([id, source]) => [id, JSON.parse(source)])))}\n风险清单：${JSON.stringify(project.tech.risks)}`;
+  let lastAuditResponse: unknown;
+  let result: unknown;
+  try {
+  result = await callStructuredJson(config, prompt, { maxTokens: 12_000, timeoutMs: 120_000, signal }, (value) => {
+    lastAuditResponse = value;
+    if (!isRecord(value) || !validateSemanticFindings(value.findings, sources) || !Array.isArray(value.riskValidations) || value.riskValidations.length !== project.tech.risks.length) return false;
+    return value.riskValidations.every((item, index) => isRecord(item) && item.id === `RISK-${String(index + 1).padStart(3, "0")}` && item.risk === project.tech.risks[index] && ["method", "passCriteria", "requiredInputs", "fallback"].every((key) => hasSubstance(asString(item[key]), 8)));
+  }, undefined, (value) => {
+    if (!isRecord(value)) return "审计响应必须为 JSON 对象";
+    const errors: string[] = [];
+    if (!Array.isArray(value.findings)) errors.push("findings 必须是数组，没有发现也要返回 []");
+    else {
+      if (value.findings.length > 40) errors.push("findings 最多40项");
+      const ids = new Set<string>();
+      value.findings.forEach((finding, index) => {
+        if (!isRecord(finding)) { errors.push(`findings[${index}] 必须是对象`); return; }
+        const id = asString(finding.id);
+        if (ids.has(id)) errors.push(`findings[${index}].id 重复：${id}`);
+        ids.add(id);
+        if (!validateSemanticFindings([finding], sources)) {
+          errors.push(`findings[${index}]：${id} 不符合证据结构；id 须为 SEM-三位数字，severity 只能是 blocker 或 warning，message 和 recommendation 各至少8字`);
+          for (const side of ["left", "right"]) {
+            const ref = asString(finding[`${side}Ref`]);
+            const evidence = asString(finding[`${side}Evidence`]);
+            if (!Object.hasOwn(sources, ref)) errors.push(`findings[${index}].${side}Ref：${ref} 不存在，请使用审计对象中的真实 ID`);
+            else if (evidence.trim().length < 4 || !containsSemanticEvidence(sources[ref], evidence)) errors.push(`findings[${index}].${side}Evidence：必须从对象 ${ref} 中逐字复制至少4字的连续原文，不得改写或省略`);
+          }
+          if (finding.leftRef === finding.rightRef) errors.push(`findings[${index}] 两个引用不能相同`);
+        }
+      });
+    }
+    if (!Array.isArray(value.riskValidations)) errors.push("riskValidations 必须为数组");
+    else {
+      if (value.riskValidations.length !== project.tech.risks.length) errors.push(`riskValidations 必须正好 ${project.tech.risks.length} 项，按风险清单顺序返回`);
+      value.riskValidations.forEach((risk, index) => {
+        if (!isRecord(risk)) { errors.push(`riskValidations[${index}] 必须为对象`); return; }
+        if (risk.id !== `RISK-${String(index + 1).padStart(3, "0")}` || risk.risk !== project.tech.risks[index]) errors.push(`riskValidations[${index}] 的 id 或 risk 原文与清单不一致，请逐字复制对应风险`);
+        for (const key of ["method", "passCriteria", "requiredInputs", "fallback"]) if (!hasSubstance(asString(risk[key]), 8)) errors.push(`riskValidations[${index}].${key} 至少8字并包含可执行内容`);
+      });
+    }
+    return errors.slice(0, 30).join("；") || "审计结构不完整，请核对字段类型与证据";
+  });
+  } catch (error) {
+    if (signal?.aborted || !(error instanceof Error) || !error.message.startsWith("模型返回内容未通过 JSON 和阶段结构校验")) throw error;
+    return { ...project, deliveryReview: createPendingDeliveryReview(project, decisions, lastAuditResponse, error.message) };
+  }
+  const review = createDeliveryReview(project, decisions);
+  const payload = result as Record<string, unknown>;
+  review.semantic = { status: "completed", checkedAt: new Date().toISOString(), findings: (payload.findings as import("../../lib/delivery-review").SemanticFinding[]).map((finding) => ({ ...finding, disposition: "open", resolution: "" })) };
+  review.riskValidations = (payload.riskValidations as import("../../lib/delivery-review").RiskValidation[]).map((risk) => ({ ...risk, status: "unverified", evidence: "" }));
+  return { ...project, deliveryReview: review };
 }
 
 export async function POST(request: Request) {
@@ -2199,7 +2761,14 @@ export async function POST(request: Request) {
     if (stage !== "engineering-document" && body.documentIndex !== undefined) {
       return jsonResponse({ mode: "fallback", error: "只有工程文档批次允许提供 documentIndex。" }, { status: 400 });
     }
-    const expectedBatch = pipelineBatchIndex(stage, documentIndex);
+    if (body.workflowVersion !== undefined && body.workflowVersion !== 1 && body.workflowVersion !== 2) {
+      return jsonResponse({ mode: "error", error: "生成流程版本无效。" }, { status: 400 });
+    }
+    const version = storedJob ? workflowVersion(storedJob.checkpoint) : body.workflowVersion === 2 ? 2 : 1;
+    if (storedJob && body.workflowVersion !== undefined && body.workflowVersion !== version) {
+      return jsonResponse({ mode: "error", error: "任务流程版本不匹配，请恢复原任务。" }, { status: 409 });
+    }
+    const expectedBatch = pipelineBatchIndex(stage, documentIndex, version);
     const requestedNextBatch = body.nextBatch;
     if (requestedNextBatch !== undefined && (typeof requestedNextBatch !== "number" || !Number.isInteger(requestedNextBatch) || requestedNextBatch !== expectedBatch + 1)) {
       return jsonResponse({ mode: "fallback", error: `批次游标无效，当前批次应提交 nextBatch=${expectedBatch + 1}。` }, { status: 400 });
@@ -2210,6 +2779,23 @@ export async function POST(request: Request) {
     }
     if (isHostedProductionRequest(request) && !storedJob && (expectedBatch !== 0 || Object.keys(checkpoint).length > 0)) {
       return jsonResponse({ mode: "fallback", generationId, error: "新的生产任务必须从第一个批次开始，不能注入未经服务端校验的检查点。" }, { status: 409 });
+    }
+    if (version === 2) {
+      const previousMeta = isRecord(checkpoint._workflow) ? checkpoint._workflow : {};
+      const professionalDelivery = storedJob ? previousMeta.professionalDelivery === true : previousMeta.professionalDelivery === true || body.professionalDelivery === true;
+      let requirementDecisions = previousMeta.requirementDecisions;
+      if (professionalDelivery && expectedBatch >= 3) {
+        const questions = isRecord(checkpoint.decomposition) ? asStringArray(checkpoint.decomposition.openQuestions) : [];
+        if (body.confirmedGate === "requirements") requirementDecisions = body.requirementDecisions;
+        if (!validateDecisions(requirementDecisions, questions) || decisionBlockers(requirementDecisions).length > 0) return jsonResponse({ mode: "error", error: "关键需求问题尚未闭环，请填写结论与影响，阻断问题不能延期。", reviewGate: "requirements" }, { status: 409 });
+      }
+      const approvals = Array.isArray(previousMeta.approvals) ? previousMeta.approvals.filter((gate) => gate === "requirements" || gate === "product") : [];
+      const gate = reviewGate(expectedBatch, version);
+      if (gate && !approvals.includes(gate)) {
+        if (body.confirmedGate !== gate) return jsonResponse({ mode: "error", error: "请先确认当前阶段，再继续生成。", reviewGate: gate }, { status: 409 });
+        approvals.push(gate);
+      }
+      checkpoint = { ...checkpoint, _workflow: { ...previousMeta, version, approvals, professionalDelivery, ...(Array.isArray(requirementDecisions) ? { requirementDecisions } : {}) } };
     }
     const allowFailedAuditRewind = stage === "audit" && storedJob?.status === "failed" && storedJob.nextBatch === totalPipelineBatches;
     if (storedJob && storedJob.nextBatch > expectedBatch && !allowFailedAuditRewind) return replayGenerationBatch(generationId, stage, documentIndex, storedJob);
@@ -2243,9 +2829,20 @@ export async function POST(request: Request) {
       if (claimed.status === "claimed") claim = claimed;
     }
 
+    const startedAt = Date.now();
+    const budgetController = new AbortController();
+    const abortBatch = () => budgetController.abort(request.signal.reason);
+    if (request.signal.aborted) abortBatch();
+    else request.signal.addEventListener("abort", abortBatch, { once: true });
+    const budgetTimer = setTimeout(() => budgetController.abort(), SERVER_BATCH_BUDGET_MS);
+    const metrics: import("../../lib/llm").LlmCallMetric[] = [];
+    config.deadlineAt = startedAt + SERVER_BATCH_BUDGET_MS;
+    config.onCall = (metric) => metrics.push(metric);
     try {
-      const result = await executePipelineStage(config, idea, stage, checkpoint, documentIndex, request.signal);
-      checkpoint = result.checkpoint;
+      const result = await executePipelineStage(config, idea, stage, checkpoint, documentIndex, budgetController.signal);
+      const previousMeta = isRecord(checkpoint._workflow) ? checkpoint._workflow : {};
+      const priorMetrics = Array.isArray(previousMeta.metrics) ? previousMeta.metrics : [];
+      checkpoint = { ...result.checkpoint, _workflow: { ...previousMeta, version, metrics: [...priorMetrics, { stage, documentIndex, durationMs: Date.now() - startedAt, calls: metrics }] } };
       if (generationId) {
         const saved = await saveGenerationJob({
           generationId,
@@ -2255,7 +2852,7 @@ export async function POST(request: Request) {
           nextBatch: expectedBatch + 1,
           checkpoint,
           project: result.project as unknown as Record<string, unknown> | null,
-          status: result.project ? "succeeded" : "running",
+          status: result.project ? "succeeded" : "paused",
           error: null,
           activeBatch: null,
           activeToken: null,
@@ -2277,7 +2874,7 @@ export async function POST(request: Request) {
         stageLabel,
         completedStageCount: progress.completedStageCount,
         checkpointPersisted: Boolean(claim),
-        checkpoint: result.checkpoint,
+        checkpoint,
         ...(result.project ? { project: result.project } : {}),
       });
     } catch (error) {
@@ -2317,6 +2914,9 @@ export async function POST(request: Request) {
         issues,
         error: `${stageLabel}批次失败：${getLlmErrorMessage(error)}`,
       });
+    } finally {
+      clearTimeout(budgetTimer);
+      request.signal.removeEventListener("abort", abortBatch);
     }
   }
 

@@ -1,3 +1,4 @@
+import { isDeliveryReview } from "./delivery-review";
 import { auditProject } from "./readiness";
 import type { DevelopmentReadiness, Project } from "./project-types";
 
@@ -28,12 +29,12 @@ function isPriority(value: unknown): value is "P0" | "P1" | "P2" {
 }
 
 function isRequirementActor(value: unknown) {
-  return isRecord(value) && hasStrings(value, ["name", "role", "needs", "evidence"]);
+  return isRecord(value) && hasStrings(value, ["id", "name", "role", "needs", "evidence"]);
 }
 
 function isRequirementScenario(value: unknown) {
   return isRecord(value)
-    && hasStrings(value, ["id", "title", "actor", "trigger", "precondition", "success"])
+    && hasStrings(value, ["id", "title", "actorId", "actor", "trigger", "precondition", "success"])
     && hasStringArrays(value, ["steps", "exceptions"]);
 }
 
@@ -43,14 +44,14 @@ function isRequirementAcceptance(value: unknown) {
 
 function isUser(value: unknown) {
   return isRecord(value)
-    && hasStrings(value, ["name", "role", "description", "evidence"])
+    && hasStrings(value, ["actorId", "name", "role", "description", "evidence"])
     && hasStringArrays(value, ["tags", "jobs", "painPoints", "successSignals"])
     && (value.primary === undefined || typeof value.primary === "boolean");
 }
 
 function isFlowStep(value: unknown) {
   return isRecord(value)
-    && hasStrings(value, ["title", "description", "actor", "screenId"])
+    && hasStrings(value, ["title", "description", "actorId", "actor", "scenarioId", "screenId"])
     && hasStringArrays(value, ["preconditions", "inputs", "systemActions", "outputs", "exceptions"]);
 }
 
@@ -58,13 +59,13 @@ function isFeature(value: unknown) {
   return isRecord(value)
     && hasStrings(value, ["id", "title", "description", "value", "userStory"])
     && isPriority(value.priority)
-    && hasStringArrays(value, ["preconditions", "acceptanceCriteria", "businessRules", "edgeCases", "dependencies"]);
+    && hasStringArrays(value, ["requirementIds", "scenarioIds", "preconditions", "acceptanceCriteria", "businessRules", "edgeCases", "dependencies"]);
 }
 
 function isPrototypeScreen(value: unknown) {
   return isRecord(value)
     && hasStrings(value, ["id", "label", "title", "description", "cta", "route"])
-    && hasStringArrays(value, ["layout", "components", "states", "interactions", "dataBindings", "accessibility"]);
+    && hasStringArrays(value, ["featureIds", "layout", "components", "states", "interactions", "dataBindings", "accessibility"]);
 }
 
 function isArchitectureItem(value: unknown) {
@@ -276,6 +277,7 @@ function isEngineering(value: unknown) {
 
 export function isRestorableProject(value: unknown, requireReadiness = true): value is Project {
   if (!isRecord(value) || !hasStrings(value, ["title", "idea", "oneLiner"])) return false;
+  if (value.deliveryReview !== undefined && !isDeliveryReview(value.deliveryReview)) return false;
   if (value.provenance !== undefined && (!isRecord(value.provenance) || value.provenance.origin !== "model" || !hasStrings(value.provenance, ["label", "generatedAt"]))) return false;
 
   const decomposition = value.decomposition;

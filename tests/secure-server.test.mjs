@@ -17,5 +17,11 @@ test("local production start protects proxy and early internal responses", async
   }
   assert.match(script, /redirect: "error"/);
   assert.match(script, /127\.0\.0\.1/);
+  assert.match(script, /FDE_TRUSTED_PROXY/);
+  assert.match(script, /x-fde-original-host/);
+  assert.match(script, /x-fde-local-client/);
+  assert.match(script, /oai-authenticated-user-id/);
+  assert.match(script, /transfer-encoding/);
+  assert.match(script, /readOption\(\["--hostname", "-H"\], "127\.0\.0\.1"\)/);
   assert.match(script, /Bad Gateway/);
 });

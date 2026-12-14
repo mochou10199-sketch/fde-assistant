@@ -203,6 +203,50 @@ export function hasApiExample(value: unknown, fieldNames: readonly string[] = []
   return examplePattern.test(normalized);
 }
 
+function exampleEntries(value: unknown, entries: Array<[string, unknown]> = [], seen = new Set<object>()) {
+  if (!value || typeof value !== "object" || seen.has(value)) return entries;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    value.forEach((item) => exampleEntries(item, entries, seen));
+    return entries;
+  }
+  Object.entries(value).forEach(([key, item]) => {
+    entries.push([key.trim().toLowerCase(), item]);
+    exampleEntries(item, entries, seen);
+  });
+  return entries;
+}
+
+function exampleTypeMatches(value: unknown, declaredType: string) {
+  const type = declaredType.toLowerCase();
+  const matches: Array<(candidate: unknown) => boolean> = [];
+  if (/array|list|\[\]/.test(type)) matches.push((candidate) => Array.isArray(candidate));
+  if (/bool/.test(type)) matches.push((candidate) => typeof candidate === "boolean");
+  if (/int|number|float|decimal/.test(type)) matches.push((candidate) => typeof candidate === "number" && Number.isFinite(candidate));
+  if (/object|json|map|record|结构|对象/.test(type)) matches.push((candidate) => Boolean(candidate) && typeof candidate === "object");
+  if (/string|text|enum|id|date|url|uuid/.test(type)) matches.push((candidate) => typeof candidate === "string");
+  if (matches.length > 0) return matches.some((matcher) => matcher(value));
+  return true;
+}
+
+/**
+ * Stronger than hasApiExample: every required declared field must be present,
+ * and fields with an unambiguous primitive type must match the example value.
+ */
+export function hasApiExampleSchema(value: unknown, fields: readonly { name: string; type: string; required: boolean }[]) {
+  const parsed = parseExampleJson(value);
+  if (!parsed || typeof parsed !== "object") return false;
+  const entries = exampleEntries(parsed);
+  const byName = new Map(entries);
+  return fields.every((field) => {
+    const name = normalizeText(field.name).toLowerCase();
+    if (!name) return false;
+    const present = byName.has(name);
+    if (field.required && !present) return false;
+    return !present || exampleTypeMatches(byName.get(name), field.type);
+  });
+}
+
 export function hasErrorDetail(value: unknown) {
   return hasSemanticText(value, 4, errorDetailPattern);
 }

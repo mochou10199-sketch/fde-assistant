@@ -1,6 +1,7 @@
 import {
   engineeringContract,
   hasApiExample,
+  hasApiExampleSchema,
   hasApiPurpose,
   hasAuthPolicy,
   hasEntityLifecycleCoverage,
@@ -20,6 +21,7 @@ import {
   hasTimeoutPolicy,
 } from "./engineering-contract";
 import type { DevelopmentReadiness, Project, ReadinessCheck, ReadinessCheckStatus, ReadinessStage } from "./project-types";
+import { crossReferenceIssues, formatCrossReferenceIssues } from "./cross-reference-validation";
 
 const READINESS_THRESHOLD = 90;
 
@@ -86,6 +88,7 @@ function hasTaskCycle(project: Project) {
 }
 
 function auditRequirementStage(project: Project) {
+  const referenceIssues = crossReferenceIssues(project, "discovery");
   const decomposition = project.decomposition;
   return stage("decompose", "需求拆解", [
     required(Boolean(project.idea.trim()), "REQ-INPUT", "原始想法存在", "必须保留客户本次输入。", project.idea, "返回输入页补充真实业务想法。"),
@@ -94,6 +97,7 @@ function auditRequirementStage(project: Project) {
     required(decomposition.scenarios.length >= 3 && decomposition.scenarios.every((scenario) => completeStrings([scenario.id, scenario.title]) && completeDetailedStrings([scenario.actor], 1, 3) && completeDetailedStrings([scenario.trigger, scenario.precondition, scenario.success], 3, 16) && completeDetailedStrings(scenario.steps, 3, 8) && completeDetailedStrings(scenario.exceptions, 3, 8)), "REQ-SCENARIOS", "场景完整", "至少覆盖正常、异常和人工接管场景；每个场景都必须可执行。", `${decomposition.scenarios.length} 个场景`, "补充执行角色、前置条件、至少三个具体步骤和空数据/失败/人工接管分支。"),
     required(decomposition.acceptanceCriteria.length >= 5 && decomposition.acceptanceCriteria.every((item) => completeStrings([item.id, item.criterion, item.verification])), "REQ-ACCEPTANCE", "验收标准完整", "需求必须可以被测试或用户验收。", `${decomposition.acceptanceCriteria.length} 条验收标准`, "为每个核心目标补充可观察验收条件和验证方式。"),
     required(unique(decomposition.scenarios.map((item) => item.id)) && unique(decomposition.acceptanceCriteria.map((item) => item.id)), "REQ-UNIQUE-IDS", "需求 ID 唯一", "场景和验收标准不能有重复 ID。", "场景/验收 ID 集合", "重新编号并同步所有引用。"),
+    required(referenceIssues.length === 0, "REQ-CROSS-REFERENCE", "需求引用闭环", referenceIssues.length === 0 ? "用户和场景均关联到真实需求角色。" : formatCrossReferenceIssues(referenceIssues), "角色、用户、场景的稳定 ID 关联扫描", "为每个用户和场景补充真实 actorId，并保持显示名称与 ID 指向对象一致。"),
     required(completeDetailedStrings(decomposition.inputs) && completeDetailedStrings(decomposition.outputs), "REQ-IO", "输入输出完整", "每个项目至少需要一个明确输入和输出。", `输入 ${decomposition.inputs.length} 项，输出 ${decomposition.outputs.length} 项`, "补充真实输入、可观察输出及其来源。"),
     warning(decomposition.openQuestions.length === 0, "REQ-OPEN-QUESTIONS", "开放问题已处理", "仍有开放问题时可以进入评审，但不能当作已确认事实。", `${decomposition.openQuestions.length} 个开放问题`, "由客户或产品负责人逐项确认，并更新需求版本。"),
   ]);
@@ -120,15 +124,18 @@ function auditUsersStage(project: Project) {
 }
 
 function auditFlowStage(project: Project) {
+  const referenceIssues = crossReferenceIssues(project, "flow");
   return stage("flow", "核心流程", [
     required(project.flow.length >= 5, "FLOW-COUNT", "核心流程完整", "核心流程至少需要 5 个可执行步骤。", `${project.flow.length} 个流程步骤`, "补充从输入到完成的可观察步骤。"),
     required(project.flow.every((item) => Boolean(item.title) && completeDetailedStrings([item.description], 1, 24) && completeDetailedStrings([item.actor, item.screenId], 2, 3) && completeDetailedStrings(item.preconditions, 1, 3) && completeDetailedStrings(item.inputs, 1, 3) && completeDetailedStrings(item.systemActions, 2, 8) && completeDetailedStrings(item.outputs, 1, 3) && completeDetailedStrings(item.exceptions, 2, 8)), "FLOW-FIELDS", "流程字段完整", "每个步骤必须有角色、前置、输入、系统处理、输出、异常和页面映射。", "流程字段扫描", "补全流程步骤的可执行输入、系统动作、输出、异常和 screenId。"),
     required(project.decomposition.scenarios.every((scenario) => scenario.steps.length >= 3 && scenario.exceptions.length >= 3), "FLOW-EXCEPTIONS", "异常路径完整", "每个场景必须有至少三个步骤和空数据、失败、人工接管分支。", "场景步骤和异常分支扫描", "补充空数据、失败、中断和人工接管路径。"),
+    required(referenceIssues.length === 0, "FLOW-CROSS-REFERENCE", "流程引用闭环", referenceIssues.length === 0 ? "流程均关联到真实角色和业务场景。" : formatCrossReferenceIssues(referenceIssues), "流程 actorId、scenarioId 和屏幕引用扫描", "补充真实 actorId、scenarioId；原型完成后确保 screenId 指向真实页面。"),
     warning(unique(project.flow.map((item) => item.title)), "FLOW-UNIQUE", "流程步骤无重复", "重复标题会让原型和任务映射产生歧义。", "流程标题集合", "合并重复步骤或改为明确的不同动作。"),
   ]);
 }
 
 function auditMvpStage(project: Project) {
+  const referenceIssues = crossReferenceIssues(project, "features");
   const features = project.features;
   const traceFeatureIds = new Set(project.engineering.traceability.map((item) => item.featureId));
   return stage("mvp", "MVP 功能", [
@@ -136,11 +143,13 @@ function auditMvpStage(project: Project) {
     required(unique(features.map((feature) => feature.id)), "MVP-UNIQUE-IDS", "功能 ID 唯一", "每个功能必须有唯一 ID。", "功能 ID 集合", "重新编号并同步功能文档和追踪矩阵。"),
     required(features.every((feature) => feature.title && ["P0", "P1", "P2"].includes(feature.priority) && completeDetailedStrings([feature.description, feature.value, feature.userStory], 3, 16) && completeDetailedStrings(feature.preconditions, 1, 3) && completeDetailedStrings(feature.acceptanceCriteria, 3, 8) && completeDetailedStrings(feature.businessRules, 2, 8) && completeDetailedStrings(feature.edgeCases, 2, 8) && completeDetailedStrings(feature.dependencies, 1, 3)), "MVP-FIELDS", "功能字段完整", "每项功能必须能直接拆成用户故事、前置条件、验收标准、业务规则、边界情况和依赖。", "功能字段扫描", "补全功能级可执行设计，不要只保留功能名称、说明和价值。"),
     required(features.every((feature) => traceFeatureIds.has(feature.id)), "MVP-TRACE", "每个功能可追踪", "每个 MVP 功能必须至少关联一条真实需求追踪关系。", `${features.length - features.filter((feature) => traceFeatureIds.has(feature.id)).length} 个功能缺少追踪`, "为每个功能建立需求、页面、接口、数据、测试和任务关联；无法建立时修订功能范围。"),
+    required(referenceIssues.length === 0, "MVP-CROSS-REFERENCE", "功能引用闭环", referenceIssues.length === 0 ? "每个功能均关联到真实验收标准和业务场景。" : formatCrossReferenceIssues(referenceIssues), "功能 requirementIds 和 scenarioIds 扫描", "为每个功能补充真实的 requirementIds 和 scenarioIds，不要只填写自由文本。"),
     warning(features.filter((feature) => feature.priority === "P0").length > 0, "MVP-P0", "核心功能存在", "没有 P0 功能时无法明确第一版验证路径。", `${features.filter((feature) => feature.priority === "P0").length} 个 P0 功能`, "确认至少一个真正验证核心价值的 P0 功能。"),
   ]);
 }
 
 function auditPrototypeStage(project: Project) {
+  const referenceIssues = crossReferenceIssues(project, "experience");
   const screenIds = new Set(project.prototype.map((screen) => screen.id));
   const tracedScreenIds = new Set(project.engineering.traceability.map((item) => item.screenId));
   return stage("prototype", "可点击原型", [
@@ -148,6 +157,7 @@ function auditPrototypeStage(project: Project) {
     required(unique(project.prototype.map((screen) => screen.id)), "PROTO-UNIQUE-IDS", "页面 ID 唯一", "页面 ID 不能重复。", "页面 ID 集合", "重新编号并同步功能文档和追踪矩阵。"),
     required(project.prototype.every((screen) => screen.id && screen.label && screen.title && completeDetailedStrings([screen.description], 1, 24) && completeDetailedStrings([screen.route, screen.cta], 2, 2) && completeDetailedStrings(screen.layout, 2, 3) && completeDetailedStrings(screen.components, 3, 3) && completeDetailedStrings(screen.states, 4, 3) && completeDetailedStrings(screen.interactions, 3, 8) && completeDetailedStrings(screen.dataBindings, 2, 8) && completeDetailedStrings(screen.accessibility, 2, 8)), "PROTO-FIELDS", "原型字段完整", "每个页面必须有路由、布局、组件、状态、交互、数据绑定和无障碍要求。", "原型字段扫描", "补全页面状态、交互细节、数据来源和无障碍要求。"),
     required([...screenIds].every((id) => tracedScreenIds.has(id)), "PROTO-TRACE", "页面可追踪", "每个原型页面都必须被需求追踪矩阵引用。", `${[...screenIds].filter((id) => !tracedScreenIds.has(id)).join("、") || "全部页面已关联"}`, "为页面建立真实的功能或需求关联，不要保留孤立页面。"),
+    required(referenceIssues.length === 0, "PROTO-CROSS-REFERENCE", "原型引用闭环", referenceIssues.length === 0 ? "原型页面、流程、功能、场景和验收标准之间没有断链。" : formatCrossReferenceIssues(referenceIssues), "流程、功能、页面和需求的稳定 ID 关联扫描", "补齐页面 featureIds、流程 screenId，并确保每个功能和场景都有真实上下游关联。"),
   ]);
 }
 
@@ -162,6 +172,7 @@ function auditTechStage(project: Project) {
 }
 
 function auditEngineeringStage(project: Project) {
+  const referenceIssues = crossReferenceIssues(project, "full");
   const engineering = project.engineering;
   const requirementIds = new Set(project.decomposition.acceptanceCriteria.map((item) => item.id));
   const featureIds = new Set(project.features.map((item) => item.id));
@@ -227,7 +238,7 @@ function auditEngineeringStage(project: Project) {
   const duplicateDocumentContents = documentSectionContents.filter((content, index, all) => all.indexOf(content) !== index);
   const documentFieldsComplete = engineering.documents.every((document) => completeStrings([document.id, document.title, document.type, document.version, document.audience, document.purpose]) && document.sections.length >= 5 && document.sections.every((section) => completeStrings([section.heading]) && completeDetailedStrings([section.content], 1, 80) && hasImplementationDetail(section.content) && completeDetailedStrings(section.checklist, 3, 3) && completeDetailedStrings(section.references, 1, 3)) && completeDetailedStrings(document.inputs) && completeDetailedStrings(document.outputs) && completeDetailedStrings(document.acceptance, 4, 12));
   const moduleFieldsComplete = [...engineering.frontend, ...engineering.backend].every((module) => completeStrings([module.id, module.name]) && hasModuleResponsibility(module.responsibility) && hasFailureHandling(module.failureHandling) && hasTestStrategy(module.testStrategy) && completeDetailedStrings(module.interfaces, 1, 3) && completeDetailedStrings(module.dependencies, 1, 3) && completeDetailedStrings(module.dataFlow, 2, 8));
-  const apiFieldsComplete = engineering.apiContracts.every((api) => completeStrings([api.id, api.method, api.path]) && hasApiPurpose(api.purpose) && hasAuthPolicy(api.auth) && hasIdempotencyPolicy(api.idempotency) && hasTimeoutPolicy(api.timeout) && hasRetryPolicy(api.retryPolicy) && hasRateLimitPolicy(api.rateLimit) && hasApiExample(api.requestExample, api.request.fields.map((field) => field.name)) && hasApiExample(api.responseExample, api.response.fields.map((field) => field.name)) && hasSideEffectsDescription(api.sideEffects) && completeStrings([api.request.contentType, api.response.contentType, api.response.successStatus]) && unique(api.request.fields.map((field) => field.name)) && unique(api.response.fields.map((field) => field.name)) && api.request.fields.length >= engineeringContract.system.apiFieldCount && api.response.fields.length >= engineeringContract.system.apiFieldCount && api.request.fields.every((field) => completeStrings([field.name, field.type, field.example]) && hasFieldDescription(field.description)) && api.response.fields.every((field) => completeStrings([field.name, field.type, field.example]) && hasFieldDescription(field.description)) && unique(api.errors.map((error) => error.code)) && api.errors.length >= engineeringContract.system.apiErrorCount && api.errors.every((error) => completeStrings([error.code]) && hasErrorTrigger(error.when) && hasErrorDetail(error.response)));
+  const apiFieldsComplete = engineering.apiContracts.every((api) => completeStrings([api.id, api.method, api.path]) && hasApiPurpose(api.purpose) && hasAuthPolicy(api.auth) && hasIdempotencyPolicy(api.idempotency) && hasTimeoutPolicy(api.timeout) && hasRetryPolicy(api.retryPolicy) && hasRateLimitPolicy(api.rateLimit) && hasApiExample(api.requestExample, api.request.fields.map((field) => field.name)) && hasApiExample(api.responseExample, api.response.fields.map((field) => field.name)) && hasApiExampleSchema(api.requestExample, api.request.fields) && hasApiExampleSchema(api.responseExample, api.response.fields) && hasSideEffectsDescription(api.sideEffects) && completeStrings([api.request.contentType, api.response.contentType, api.response.successStatus]) && unique(api.request.fields.map((field) => field.name)) && unique(api.response.fields.map((field) => field.name)) && api.request.fields.length >= engineeringContract.system.apiFieldCount && api.response.fields.length >= engineeringContract.system.apiFieldCount && api.request.fields.every((field) => completeStrings([field.name, field.type, field.example]) && hasFieldDescription(field.description)) && api.response.fields.every((field) => completeStrings([field.name, field.type, field.example]) && hasFieldDescription(field.description)) && unique(api.errors.map((error) => error.code)) && api.errors.length >= engineeringContract.system.apiErrorCount && api.errors.every((error) => completeStrings([error.code]) && hasErrorTrigger(error.when) && hasErrorDetail(error.response)));
   const dataFieldsComplete = engineering.dataEntities.every((entity) => completeStrings([entity.name, entity.primaryKey]) && hasEntityPurpose(entity.purpose) && hasRetentionPolicy(entity.retention) && unique(entity.fields.map((field) => field.name)) && entity.fields.length >= engineeringContract.system.entityFieldCount && entity.fields.every((field) => completeStrings([field.name, field.type, field.source]) && hasFieldDescription(field.description)) && completeDetailedStrings(entity.indexes, engineeringContract.system.entityIndexCount, 3) && completeDetailedStrings(entity.relationships, engineeringContract.system.entityRelationshipCount, 3) && completeDetailedStrings(entity.constraints, engineeringContract.system.entityConstraintCount, 8) && hasEntityLifecycleCoverage(entity.lifecycle));
   const stateFieldsComplete = engineering.stateModels.every((model) => completeStrings([model.id, model.name, model.initialState]) && completeStrings(model.states, engineeringContract.system.stateCount) && completeStrings(model.terminalStates) && model.transitions.length >= engineeringContract.system.stateTransitionCount && model.transitions.every((transition) => completeDetailedStrings([transition.from, transition.event, transition.to], 3, 2) && completeDetailedStrings([transition.guard, transition.sideEffect], 2, 8)));
   const testFieldsComplete = engineering.testing.cases.every((testCase) => completeStrings([testCase.id, testCase.title, testCase.type]) && completeDetailedStrings([testCase.expected, testCase.expectedEvidence, testCase.cleanup, testCase.automation], 4, 12) && completeDetailedStrings(testCase.preconditions, 2, 3) && completeDetailedStrings(testCase.steps, 3, 8) && completeDetailedStrings(testCase.testData, 2, 3));
@@ -256,6 +267,7 @@ function auditEngineeringStage(project: Project) {
     required(engineering.deployment.environments.length >= engineeringContract.operations.environmentCount && engineering.deployment.configuration.length >= engineeringContract.operations.configurationCount && engineering.deployment.pipeline.length >= engineeringContract.operations.pipelineCount && engineering.deployment.observability.length >= engineeringContract.operations.observabilityCount && engineering.deployment.rollback.length >= engineeringContract.operations.rollbackCount && engineering.deployment.backupAndRecovery.length >= engineeringContract.operations.backupCount && engineering.deployment.incidentResponse.length >= engineeringContract.operations.incidentCount, "DOCS-OPS", "部署运维完整", "至少需要开发、测试、生产环境以及发布、监控、备份、回滚和事故响应设计。", `${engineering.deployment.environments.length} 个环境`, "补充环境、配置、发布、监控、备份、回滚和事故响应。"),
     required(environmentFieldsComplete, "DOCS-OPS-DETAIL", "环境定义完整", "每个环境必须有用途、配置、依赖和数据策略。", "环境矩阵字段扫描", "补全环境配置和数据策略，未知内容标记待确认。"),
     required(engineering.traceability.length >= engineeringContract.operations.traceCount && traceIssues.length === 0, "DOCS-TRACE", "追踪矩阵无断链", traceIssues.length === 0 ? "所有追踪关系都引用了真实 ID。" : `存在断链：${traceIssues.slice(0, 6).join("；")}`, `${engineering.traceability.length} 条追踪关系`, "只引用已经存在的需求、功能、页面、API、实体、测试和任务 ID。"),
+    required(referenceIssues.length === 0, "DOCS-CROSS-REFERENCE", "工程引用语义闭环", referenceIssues.length === 0 ? "追踪矩阵不仅引用真实 ID，且关系与功能声明一致。" : formatCrossReferenceIssues(referenceIssues), "工程对象、需求关系和追踪矩阵的语义一致性扫描", "修复 traceability 中与功能 requirementIds、页面 featureIds 不一致的关系，并补齐 API、实体、测试和任务覆盖。"),
     required(traceFieldsComplete, "DOCS-TRACE-DETAIL", "追踪行字段完整", "每条追踪关系必须有完整的稳定 ID、测试引用、状态和备注。", "追踪矩阵字段扫描", "补全追踪关系，且只引用真实 ID。"),
     required(duplicateTraceRows.length === 0, "DOCS-TRACE-UNIQUE", "追踪关系无重复", duplicateTraceRows.length === 0 ? "追踪矩阵没有重复关系。" : `重复关系：${duplicateTraceRows.slice(0, 5).join("；")}`, "追踪关系唯一性扫描", "合并重复追踪行，避免同一关系被重复解释。"),
     required([...featureIds].every((id) => traceRows.some((trace) => trace.featureId === id)) && [...screenIds].every((id) => traceRows.some((trace) => trace.screenId === id)) && [...requirementIds].every((id) => tracedRequirementIds.has(id)), "DOCS-TRACE-COVERAGE", "追踪覆盖完整", "每个 MVP 功能、原型页面和验收标准都必须出现在追踪矩阵。", "功能、页面和需求覆盖扫描", "为每个真实功能、页面和验收标准建立追踪关系；不能使用不存在的 ID。"),

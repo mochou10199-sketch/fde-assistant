@@ -1,5 +1,11 @@
 "use client";
 
+import { DeliveryReviewPanel } from "./DeliveryReviewPanel";
+import { initialDecisions, validateDecisions, deferUnansweredQuestions, projectDeliveryBlockers, type RequirementDecision, type DeliveryReview } from "../lib/delivery-review";
+import { createEngineeringArtifacts } from "../lib/engineering-artifacts";
+
+import { BATCH_TIMEOUT_MS, pipelineFor, workflowVersion, reviewGate, pendingReviewGate, type ReviewGate, type GenerationDepth } from "../lib/generation-workflow";
+import { saveHistory, readHistory, deleteHistory, type HistoryEntry } from "../lib/project-history";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createMarkdownDocuments, createMarkdownZip } from "../lib/markdown-export";
 import { probeModelConnection, type ModelConnectionResult } from "../lib/model-connection";
@@ -9,7 +15,7 @@ import { auditProject } from "../lib/readiness";
 
 type StageId = "decompose" | "brief" | "users" | "flow" | "mvp" | "prototype" | "tech" | "docs";
 type Stage = { id: StageId; label: string; hint: string };
-type ProjectStatus = "idle" | "generating" | "ready" | "draft" | "error";
+type ProjectStatus = "idle" | "generating" | "ready" | "draft" | "error" | "paused" | "review";
 type ModelCallMode = "idle" | "testing" | "model" | "local" | "fallback";
 type GenerationMode = "model" | "blocked" | "error";
 type GenerationResponseMode = GenerationMode | "local" | "fallback" | "partial";
@@ -37,22 +43,6 @@ const generationPhases = [
   { label: "工程文档", message: "生成研发、测试和验收交付清单" },
 ];
 
-const pipelineBatches = [
-  { stage: "foundation", phaseIndex: 0, completedStageCount: 1, message: "正在建立需求事实、目标、输入输出和边界骨架" },
-  { stage: "people", phaseIndex: 1, completedStageCount: 2, message: "正在生成角色与用户画像，并逐字段校验任务和痛点" },
-  { stage: "scenarios", phaseIndex: 2, completedStageCount: 3, message: "正在生成业务场景、异常分支和可测试验收条件" },
-  { stage: "flow", phaseIndex: 3, completedStageCount: 4, message: "正在生成并校验核心用户流程" },
-  { stage: "features", phaseIndex: 4, completedStageCount: 5, message: "正在生成 MVP 功能、规则、边界和完成条件" },
-  { stage: "prototype", phaseIndex: 5, completedStageCount: 6, message: "正在生成页面、状态、交互和产品文档目录" },
-  { stage: "tech", phaseIndex: 6, completedStageCount: 7, message: "正在评估架构、技术栈、风险和验证计划" },
-  { stage: "engineering-document-registry", phaseIndex: 7, completedStageCount: 7, message: "正在规划 12 份正式文档、目录和架构决策" },
-  ...Array.from({ length: 12 }, (_, documentIndex) => ({ stage: "engineering-document" as const, documentIndex, phaseIndex: 7, completedStageCount: 7, message: `正在生成并独立校验工程文档 ${documentIndex + 1} / 12` })),
-  { stage: "engineering-system", phaseIndex: 7, completedStageCount: 7, message: "正在生成模块、接口、数据和状态模型" },
-  { stage: "engineering-quality", phaseIndex: 7, completedStageCount: 7, message: "正在生成安全、测试与 AI 质量方案" },
-  { stage: "engineering-operations", phaseIndex: 7, completedStageCount: 7, message: "正在生成部署、任务和追踪矩阵" },
-  { stage: "audit", phaseIndex: 7, completedStageCount: 8, message: "正在执行最终结构、引用和开发准入审计" },
-] as const;
-
 const generationCheckpointStorageKey = "fde-assistant-generation-checkpoint-v4";
 const legacyGenerationCheckpointStorageKey = "fde-assistant-generation-checkpoint-v3";
 const savedProjectStorageKey = "fde-assistant-project-v1";
@@ -65,10 +55,10 @@ const modelApiKeyMaxLength = 4_096;
 type ValidationIssue = { path: string; code: string; message: string };
 type ReadinessIssue = { id: string; label: string; detail: string; evidence: string; remediation: string };
 type GenerationIssue = ValidationIssue | ReadinessIssue;
-type SavedGeneration = { idea: string; model: string; nextBatch: number; checkpoint: Record<string, unknown>; generationId?: string };
+type SavedGeneration = { depth?: GenerationDepth; idea: string; model: string; nextBatch: number; checkpoint: Record<string, unknown>; generationId?: string };
 type SavedProject = { version: 1; idea: string; project: Project; confirmedStages: StageId[]; savedAt: string; generationId?: string; draft?: boolean };
 type SavedDraft = { version: 1; idea: string; project: Project; confirmedStages: StageId[]; savedAt: string; generationId?: string };
-type ServerGenerationSummary = { generationId: string; idea: string; model: string; nextBatch: number; status: "running" | "failed" | "succeeded"; error?: string; updatedAt?: string };
+type ServerGenerationSummary = { generationId: string; idea: string; model: string; nextBatch: number; status: "running" | "paused" | "failed" | "succeeded"; error?: string; updatedAt?: string };
 
 function readStorageValue(storage: Storage, key: string) {
   try {
@@ -160,7 +150,7 @@ function readSavedGeneration() {
     }
     try {
       const saved = JSON.parse(raw) as SavedGeneration;
-      if (saved && typeof saved.idea === "string" && saved.idea.trim() && typeof saved.model === "string" && saved.model.trim() && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch < pipelineBatches.length && isRecord(saved.checkpoint) && (saved.generationId === undefined || isValidGenerationId(saved.generationId))) return saved;
+      if (saved && typeof saved.idea === "string" && saved.idea.trim() && typeof saved.model === "string" && saved.model.trim() && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= 24 && isRecord(saved.checkpoint) && (saved.generationId === undefined || isValidGenerationId(saved.generationId))) return saved;
       removeStorageValue(storage, key);
     } catch {
       // Try the next storage location without replacing a valid checkpoint.
@@ -213,7 +203,8 @@ function readSavedProject() {
     try {
       const saved = JSON.parse(raw) as Partial<SavedProject>;
       const savedAt = typeof saved.savedAt === "string" ? Date.parse(saved.savedAt) : Number.NaN;
-      if (saved.version !== 1 || typeof saved.idea !== "string" || !saved.idea.trim() || !isRestorableProject(saved.project) || !isStoredTimestampRecent(savedAt)) {
+      const projectIdeaMatches = isRecord(saved.project) && typeof saved.project.idea === "string" && typeof saved.idea === "string" && saved.project.idea.trim() === saved.idea.trim();
+      if (saved.version !== 1 || typeof saved.idea !== "string" || !saved.idea.trim() || !projectIdeaMatches || !isRestorableProject(saved.project) || !isStoredTimestampRecent(savedAt)) {
         if (storage) removeStorageValue(storage, savedProjectStorageKey);
         continue;
       }
@@ -267,7 +258,8 @@ function readSavedDraft() {
     try {
       const saved = JSON.parse(raw) as Partial<SavedDraft>;
       const savedAt = typeof saved.savedAt === "string" ? Date.parse(saved.savedAt) : Number.NaN;
-      if (saved.version !== 1 || typeof saved.idea !== "string" || !saved.idea.trim() || !isRestorableProject(saved.project, false) || !isStoredTimestampRecent(savedAt)) {
+      const projectIdeaMatches = isRecord(saved.project) && typeof saved.project.idea === "string" && typeof saved.idea === "string" && saved.project.idea.trim() === saved.idea.trim();
+      if (saved.version !== 1 || typeof saved.idea !== "string" || !saved.idea.trim() || !projectIdeaMatches || !isRestorableProject(saved.project, false) || !isStoredTimestampRecent(savedAt)) {
         if (storage) removeStorageValue(storage, savedDraftStorageKey);
         continue;
       }
@@ -313,8 +305,8 @@ function clearSavedDraft() {
 function resumeBatchIndex(saved: SavedGeneration) {
   const savedEngineering = saved.checkpoint.engineering;
   const hasDocumentRegistry = Boolean(savedEngineering && typeof savedEngineering === "object" && Array.isArray((savedEngineering as { documentRegistry?: unknown }).documentRegistry));
-  const boundedNextBatch = Math.min(saved.nextBatch, pipelineBatches.length - 1);
-  return boundedNextBatch >= 7 && !hasDocumentRegistry ? 7 : boundedNextBatch;
+  const boundedNextBatch = Math.min(saved.nextBatch, pipelineFor(workflowVersion(saved.checkpoint)).length - 1);
+  return workflowVersion(saved.checkpoint) === 1 && boundedNextBatch >= 7 && !hasDocumentRegistry ? 7 : boundedNextBatch;
 }
 
 function createGenerationId() {
@@ -454,8 +446,28 @@ function emptyProject(rawIdea = ""): Project {
   };
 }
 
+function checkpointPreview(saved: SavedGeneration): Project {
+  const empty = emptyProject(saved.idea);
+  const cp = saved.checkpoint;
+  const preview = { ...empty, ...cp, idea: saved.idea, decomposition: { ...empty.decomposition, ...(isRecord(cp.decomposition) ? cp.decomposition : {}) }, brief: { ...empty.brief, ...(isRecord(cp.brief) ? cp.brief : {}) }, tech: { ...empty.tech, ...(isRecord(cp.tech) ? cp.tech : {}) }, engineering: { ...empty.engineering, ...(isRecord(cp.engineering) ? cp.engineering : {}) } } as Project;
+  if (!isRestorableProject(preview, false)) throw new Error("检查点内容结构无效，无法展示或恢复。");
+  return preview;
+}
+
 export function FDEWorkbench() {
   const [idea, setIdea] = useState("");
+  const [generationDepth, setGenerationDepth] = useState<GenerationDepth>("delivery");
+  const [pendingGate, setPendingGate] = useState<ReviewGate | null>(null);
+  const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
+  const [historyError, setHistoryError] = useState("");
+  const [batchStats, setBatchStats] = useState({ durationMs: 0, calls: 0, inputTokens: 0, outputTokens: 0 });
+  const [pauseRequested, setPauseRequested] = useState(false);
+  const [impactPending, setImpactPending] = useState(false);
+  const [reviewNotes, setReviewNotes] = useState("");
+  const [requirementDecisions, setRequirementDecisions] = useState<RequirementDecision[]>([]);
+  const pauseRef = useRef(false);
+  const ideaEditSequence = useRef(0);
+
   const [project, setProject] = useState(() => emptyProject());
   const [projectStatus, setProjectStatus] = useState<ProjectStatus>("idle");
   const [activeStage, setActiveStage] = useState<StageId>("decompose");
@@ -487,14 +499,22 @@ export function FDEWorkbench() {
   const generationCheckpointRef = useRef<SavedGeneration | null>(null);
   const toastTimer = useRef<number | null>(null);
 
+  const [deliveryTab, setDeliveryTab] = useState<"documents" | "review">("documents");
   const activeStageIndex = stages.findIndex((stage) => stage.id === activeStage);
+  const hasStagePreview = projectStatus === "paused" || projectStatus === "review" || (projectStatus === "error" && completedStageCount > 0);
+  const evaluationComplete = hasStagePreview && generationDepth === "evaluation" && (generationCheckpointRef.current?.nextBatch ?? 0) >= 7;
   const isProjectReady = projectStatus === "ready" || projectStatus === "draft";
-  const nextUnconfirmedStageIndex = stages.findIndex((stage) => !confirmedStages.includes(stage.id));
-  const firstUnconfirmedStageIndex = nextUnconfirmedStageIndex === -1 ? stages.length : nextUnconfirmedStageIndex;
-  const canConfirmActiveStage = isProjectReady && project.readiness?.status === "ready" && activeStageIndex === firstUnconfirmedStageIndex;
-  const canExport = isProjectReady && project.readiness?.status === "ready" && stages.every((stage) => confirmedStages.includes(stage.id));
+  const canDownloadReview = isProjectReady || ((projectStatus === "error" || projectStatus === "paused") && (generationCheckpointRef.current?.nextBatch ?? 0) >= 23 && project.engineering.documents.length >= 12);
+  const professionalBlockers = project.deliveryReview ? [...projectDeliveryBlockers(project), ...createEngineeringArtifacts(project).issues.filter((item) => item.severity === "blocker").map((item) => `${item.path}：${item.message}`)] : [];
+  const canConfirmActiveStage = isProjectReady && project.readiness?.status === "ready" && activeStage === "docs" && professionalBlockers.length === 0 && !stages.every((stage) => confirmedStages.includes(stage.id));
+  const canExport = professionalBlockers.length === 0 && isProjectReady && project.readiness?.status === "ready" && stages.every((stage) => confirmedStages.includes(stage.id));
   const selectedPrototype = useMemo(() => project.prototype.find((screen) => screen.id === activePrototype) ?? project.prototype[0] ?? { id: "", label: "", title: "", description: "", cta: "", route: "", layout: [], components: [], states: [], interactions: [], dataBindings: [], accessibility: [] }, [activePrototype, project.prototype]);
-  const statusText = projectStatus === "idle" ? "未生成" : projectStatus === "generating" ? "生成中" : projectStatus === "draft" ? "有未确认修改" : projectStatus === "error" ? "生成失败" : "待你确认";
+  function canViewStage(stage: StageId) {
+    if (isProjectReady) return true;
+    if (!hasStagePreview) return false;
+    return stage === "decompose" ? project.decomposition.facts.length > 0 : stage === "brief" ? Boolean(project.brief.problem) : stage === "users" ? project.users.length > 0 : stage === "flow" ? project.flow.length > 0 : stage === "mvp" ? project.features.length > 0 : stage === "prototype" ? project.prototype.length > 0 : stage === "tech" ? Boolean(project.tech.summary) : project.engineering.apiContracts.length > 0 || project.engineering.documents.length > 0;
+  }
+  const statusText = projectStatus === "review" ? "待阶段确认" : projectStatus === "paused" ? "已暂停 · 阶段草稿" : projectStatus === "idle" ? "未生成" : projectStatus === "generating" ? "生成中" : projectStatus === "draft" ? "有未确认修改" : projectStatus === "error" ? "生成失败" : "待你确认";
   const healthScore = project.readiness?.score ?? null;
   const isHostedEnvironment = runtimeSurface === "hosted";
   const hasAvailableModelCredential = Boolean(serverModelConfigured || modelConfig.apiKey || modelDraft.apiKey);
@@ -503,6 +523,14 @@ export function FDEWorkbench() {
   const modelHeaderState = hostedCredentialMissing ? "待输入密钥" : modelTestStatus === "testing" ? "检测中" : modelTestStatus === "model" ? "已连接" : modelTestStatus === "local" ? "未调用模型" : modelTestStatus === "fallback" ? "连接失败" : modelConfig.configured ? "待测试" : "未配置";
   const modelTestLabel = hostedCredentialMissing ? "需输入模型密钥" : modelTestStatus === "testing" ? "检测中…" : modelTestStatus === "model" ? "真实模型已连接" : modelTestStatus === "local" ? "未调用模型" : modelTestStatus === "fallback" ? "调用失败" : modelConfig.configured ? "待测试" : "未测试";
   const generationModeLabel = generationMode === "model" ? `MODEL · ${modelConfig.model}` : generationMode === "blocked" ? "BLOCKED · 未生成" : "ERROR · 未生成";
+
+  useEffect(() => { void refreshHistory(); }, []);
+  useEffect(() => {
+    if (pendingGate !== "requirements") return;
+    const meta = generationCheckpointRef.current?.checkpoint._workflow;
+    const saved = isRecord(meta) ? meta.requirementDecisions : null;
+    setRequirementDecisions(validateDecisions(saved, project.decomposition.openQuestions) ? saved : initialDecisions(project.decomposition.openQuestions));
+  }, [pendingGate, project.decomposition.openQuestions]);
 
   useEffect(() => () => {
     generationTimers.current.forEach((timer) => window.clearTimeout(timer));
@@ -575,7 +603,7 @@ export function FDEWorkbench() {
         }
         if (!listResponse.ok || hasLocalRecovery) return;
         const jobs = Array.isArray(listPayload.jobs)
-          ? listPayload.jobs.filter((job): job is ServerGenerationSummary => Boolean(job) && (job.status === "failed" || job.status === "running" || job.status === "succeeded") && Number.isInteger(job.nextBatch) && job.nextBatch > 0 && job.nextBatch <= pipelineBatches.length && /^[A-Za-z0-9_-]{8,128}$/.test(job.generationId)).slice(0, 5)
+          ? listPayload.jobs.filter((job): job is ServerGenerationSummary => Boolean(job) && (job.status === "failed" || job.status === "running" || job.status === "paused" || job.status === "succeeded") && Number.isInteger(job.nextBatch) && job.nextBatch > 0 && job.nextBatch <= 24 && /^[A-Za-z0-9_-]{8,128}$/.test(job.generationId)).slice(0, 5)
           : [];
         if (!cancelled) setServerRecoveryJobs(jobs);
       } catch {
@@ -603,13 +631,14 @@ export function FDEWorkbench() {
         setPersistenceWarning("");
         setIdea(restored.idea);
         setProject(restored.project);
+        setImpactPending(!restored.project.readiness);
         setProjectStatus(restoredSavedProject && !saved?.draft && restored.project.readiness?.status === "ready" ? "ready" : "draft");
         setActiveStage(restored.confirmedStages.at(-1) ? stages[Math.min(stages.findIndex((stage) => stage.id === restored.confirmedStages.at(-1)) + 1, stages.length - 1)].id : "decompose");
         setConfirmedStages(restored.confirmedStages);
         setGenerationStep(generationPhases.length);
         setCompletedStageCount(generationPhases.length);
         setGenerationMode("model");
-        setGenerationMessage(`${restoredSavedProject && !saved?.draft ? "已恢复本机保存的项目" : "已恢复本机草稿"}“${restored.project.title || "未命名项目"}”，最近保存于 ${new Date(restored.savedAt).toLocaleString("zh-CN")}。请重新审计草稿后再确认阶段。`);
+        setGenerationMessage(`${restoredSavedProject && !saved?.draft ? "已恢复本机保存的项目" : "已恢复本机草稿"}“${restored.project.title || "未命名项目"}”，最近保存于 ${new Date(restored.savedAt).toLocaleString("zh-CN")}。需求变更须同步更新下游方案，完整版本请评审后确认交付。`);
       } catch {
         clearSavedProject();
         clearSavedDraft();
@@ -623,18 +652,20 @@ export function FDEWorkbench() {
       try {
         if (readSavedProject() || readSavedDraft()) return;
         const saved = readSavedGeneration();
-        if (!saved || !saved.idea || !saved.model || !Number.isInteger(saved.nextBatch) || saved.nextBatch <= 0 || saved.nextBatch > pipelineBatches.length || !saved.checkpoint || typeof saved.checkpoint !== "object") return;
+        if (!saved || !saved.idea || !saved.model || !Number.isInteger(saved.nextBatch) || saved.nextBatch <= 0 || saved.nextBatch > pipelineFor(workflowVersion(saved.checkpoint)).length || !saved.checkpoint || typeof saved.checkpoint !== "object") return;
         const batchIndex = resumeBatchIndex(saved);
-        if (batchIndex <= 0 || batchIndex >= pipelineBatches.length) return;
+        if (batchIndex <= 0 || batchIndex >= 24) return;
         const checkpointSaved = saveGenerationCheckpoint(saved);
         generationCheckpointRef.current = saved;
         setPersistenceWarning(checkpointSaved ? "" : "本机检查点无法写入浏览器存储；当前页面仍可继续，完成后请立即导出，刷新后将无法从本机恢复。");
         setIdea(saved.idea);
-        setProject(emptyProject(saved.idea));
-        setGenerationStep(pipelineBatches[batchIndex]?.phaseIndex ?? 0);
-        setCompletedStageCount(pipelineBatches[batchIndex - 1]?.completedStageCount ?? 0);
-        setProjectStatus("error");
-        setGenerationMode("blocked");
+      setGenerationDepth(saved.depth ?? "delivery");
+      setPendingGate(pendingReviewGate(batchIndex, saved.checkpoint));
+      setProject(checkpointPreview(saved));
+        setGenerationStep(pipelineFor(workflowVersion(saved.checkpoint))[batchIndex]?.phaseIndex ?? 0);
+        setCompletedStageCount(pipelineFor(workflowVersion(saved.checkpoint))[batchIndex - 1]?.completedStageCount ?? 0);
+        setProjectStatus(pendingReviewGate(batchIndex, saved.checkpoint) ? "review" : "paused");
+        setGenerationMode("model");
         setGenerationMessage(`发现 ${saved.model} 保存的生成检查点，已完成前 ${batchIndex} 个批次；点击继续后会自动验证模型连接，并从工程文档或后续失败位置恢复。`);
         setCanResumeGeneration(true);
       } catch {
@@ -687,6 +718,7 @@ export function FDEWorkbench() {
   }
 
   async function restoreServerGeneration(generationId: string) {
+    if (projectStatus === "generating" || !await archiveCurrent()) return;
     setServerRecoveryLoading(true);
     try {
       const response = await fetch(`/api/generate?generationId=${encodeURIComponent(generationId)}`, { headers: { Accept: "application/json" }, redirect: "error" });
@@ -715,7 +747,7 @@ export function FDEWorkbench() {
         setGenerationMode("model");
         setCanResumeGeneration(false);
         setGenerationMessage(savedProject
-          ? `已恢复服务端项目“${detail.project.title}”，请从需求拆解开始按顺序确认。`
+          ? `已恢复服务端项目“${detail.project.title}”，请评审各阶段后确认交付基线。`
           : `已恢复服务端项目“${detail.project.title}”，但浏览器无法保存本机副本；服务端结果仍保留，请先导出或检查浏览器存储权限。`);
         setServerRecoveryJobs([]);
         notify(savedProject ? "已恢复服务端项目。" : "已恢复服务端项目，但本机副本保存失败。");
@@ -727,7 +759,7 @@ export function FDEWorkbench() {
       }
       const saved: SavedGeneration = { idea: detail.idea, model: detail.model, nextBatch, checkpoint: detail.checkpoint, generationId: detail.generationId };
       const batchIndex = resumeBatchIndex(saved);
-      if (batchIndex <= 0 || batchIndex >= pipelineBatches.length) {
+      if (batchIndex <= 0 || batchIndex >= 24) {
         notify("服务端检查点已完成或位置无效，请选择已完成项目恢复。");
         return;
       }
@@ -737,11 +769,13 @@ export function FDEWorkbench() {
         ? ""
         : "浏览器无法保存本机检查点，但服务端仍保留该任务；继续生成时会直接使用服务端记录，请勿更换项目想法。");
       setIdea(saved.idea);
-      setProject(emptyProject(saved.idea));
-      setGenerationStep(pipelineBatches[batchIndex]?.phaseIndex ?? 0);
-      setCompletedStageCount(pipelineBatches[batchIndex - 1]?.completedStageCount ?? 0);
-      setProjectStatus("error");
-      setGenerationMode("blocked");
+      setGenerationDepth(saved.depth ?? "delivery");
+      setPendingGate(pendingReviewGate(batchIndex, saved.checkpoint));
+      setProject(checkpointPreview(saved));
+      setGenerationStep(pipelineFor(workflowVersion(saved.checkpoint))[batchIndex]?.phaseIndex ?? 0);
+      setCompletedStageCount(pipelineFor(workflowVersion(saved.checkpoint))[batchIndex - 1]?.completedStageCount ?? 0);
+      setProjectStatus(pendingReviewGate(batchIndex, saved.checkpoint) ? "review" : "paused");
+      setGenerationMode("model");
       setGenerationMessage(`已恢复 ${saved.model} 的服务端检查点，前 ${batchIndex} 个批次已保存；点击生成后从失败位置继续。`);
       setCanResumeGeneration(true);
       setServerRecoveryJobs([]);
@@ -754,13 +788,6 @@ export function FDEWorkbench() {
     } finally {
       setServerRecoveryLoading(false);
     }
-  }
-
-  function requestServerGenerationDeletion(generationId: string | null) {
-    if (!generationId) return;
-    void fetch(`/api/generate?generationId=${encodeURIComponent(generationId)}`, { method: "DELETE", headers: { Accept: "application/json" }, redirect: "error" }).then((response) => {
-      if (!response.ok && response.status !== 404 && !(response.status === 503 && runtimeSurface !== "hosted")) notify("本机结果已清除，但服务端任务未能删除，请稍后在任务列表中重试。");
-    }).catch(() => notify("本机结果已清除，但服务端任务未能删除，请检查网络后重试。"));
   }
 
   function getEffectiveModelConfig() {
@@ -911,7 +938,155 @@ export function FDEWorkbench() {
     notify(cleared ? "大模型配置已清除。" : "当前页面配置已清除，但持久化配置删除失败。");
   }
 
-  async function generateProject() {
+  async function refreshHistory() {
+    try { setHistoryEntries(await readHistory()); setHistoryError(""); }
+    catch { setHistoryError("项目历史无法写入当前浏览器，请先保存恢复包再新建或重新生成。"); }
+  }
+
+  async function archiveProject(saved: SavedProject) {
+    try {
+      await saveHistory({ id: `${saved.generationId ?? "project"}-${Date.parse(saved.savedAt)}`, title: saved.project.title || "未命名项目", idea: saved.idea, savedAt: saved.savedAt, kind: "project", payload: saved });
+      await refreshHistory();
+      return true;
+    } catch { setHistoryError("历史版本保存失败，请先保存恢复包后再切换项目。"); return false; }
+  }
+
+  async function archiveCheckpoint(saved: SavedGeneration) {
+    try {
+      const savedAt = new Date().toISOString();
+      await saveHistory({ id: `${saved.generationId ?? "checkpoint"}-batch-${saved.nextBatch}`, title: typeof saved.checkpoint.title === "string" ? saved.checkpoint.title : saved.idea, idea: saved.idea, savedAt, kind: "checkpoint", payload: saved });
+      await refreshHistory();
+      return true;
+    } catch { setHistoryError("检查点历史保存失败，当前检查点仍可保存为恢复包。"); return false; }
+  }
+
+  async function archiveCurrent() {
+    if (isProjectReady && project.title) return archiveProject({ version: 1, idea, project, confirmedStages, savedAt: new Date().toISOString(), generationId: generationIdRef.current ?? undefined, draft: projectStatus === "draft" });
+    const saved = generationCheckpointRef.current ?? readSavedGeneration();
+    return saved ? archiveCheckpoint(saved) : true;
+  }
+
+  function resetWorkflowControls() {
+    ideaEditSequence.current += 1;
+    pauseRef.current = false;
+    setPauseRequested(false);
+    setPendingGate(null);
+    setReviewNotes("");
+    setRequirementDecisions([]);
+    setImpactPending(false);
+    setBatchStats({ durationMs: 0, calls: 0, inputTokens: 0, outputTokens: 0 });
+  }
+
+  function restoreCheckpoint(saved: SavedGeneration) {
+    if (!isRecord(saved.checkpoint) || typeof saved.idea !== "string" || saved.idea.trim().length < 6 || typeof saved.model !== "string" || !Number.isInteger(saved.nextBatch) || saved.nextBatch < 1 || saved.nextBatch > 24 || (saved.generationId !== undefined && !isValidGenerationId(saved.generationId))) throw new Error("恢复包检查点无效。");
+    const preview = checkpointPreview(saved);
+    resetWorkflowControls();
+    clearSavedProject();
+    clearSavedDraft();
+    generationCheckpointRef.current = saved;
+    generationIdRef.current = saved.generationId ?? null;
+    const next = resumeBatchIndex(saved);
+    const version = workflowVersion(saved.checkpoint);
+    const gate = pendingReviewGate(next, saved.checkpoint);
+
+    setGenerationDepth(saved.depth ?? "delivery");
+    setIdea(saved.idea);
+    setProject(preview);
+    setProjectStatus(gate ? "review" : "paused");
+    setPendingGate(gate);
+    setCompletedStageCount(pipelineFor(version)[next - 1]?.completedStageCount ?? 0);
+    setGenerationStep(pipelineFor(version)[next]?.phaseIndex ?? 0);
+    setGenerationMode("model");
+    setConfirmedStages([]);
+    setActiveStage("decompose");
+    setCanResumeGeneration(true);
+    setGenerationMessage("阶段检查点已恢复，请检查已完成内容后继续；正式交付仍需完整审计。");
+    setPersistenceWarning(saveGenerationCheckpoint(saved) ? "" : "当前检查点只能保留在页面内，请立即保存恢复包。");
+  }
+
+  async function restoreHistoryEntry(entry: HistoryEntry) {
+    if (projectStatus === "generating") return;
+    if (!await archiveCurrent()) return;
+    try {
+      if (entry.kind === "checkpoint") { restoreCheckpoint(entry.payload as SavedGeneration); return; }
+      const saved = entry.payload as SavedProject;
+      if (!saved || saved.version !== 1 || typeof saved.idea !== "string" || !isRestorableProject(saved.project, false) || saved.project.idea.trim() !== saved.idea.trim()) throw new Error("历史项目结构不完整。");
+      resetWorkflowControls();
+      clearGenerationCheckpoint();
+      clearSavedDraft();
+      generationCheckpointRef.current = null;
+      generationIdRef.current = saved.generationId ?? null;
+      setIdea(saved.idea);
+      setProject(saved.project);
+      setProjectStatus(saved.draft || saved.project.readiness?.status !== "ready" ? "draft" : "ready");
+      setImpactPending(!saved.project.readiness);
+      setConfirmedStages(normalizeConfirmedStages(saved.confirmedStages));
+      setCompletedStageCount(8);
+      setGenerationStep(8);
+      setCanResumeGeneration(false);
+      setGenerationMode("model");
+      setActiveStage("decompose");
+      setGenerationMessage("已恢复历史版本，继续评审或修改；其他版本仍保留在项目历史中。");
+      setPersistenceWarning(saveProjectSnapshot(saved.idea, saved.project, saved.confirmedStages, saved.generationId, saved.draft) ? "" : "浏览器无法保存当前版本，请保存恢复包。");
+    } catch (error) { notify(error instanceof Error ? error.message : "恢复失败。"); }
+  }
+
+  async function removeHistoryEntry(entry: HistoryEntry) {
+    if (!window.confirm(`删除历史版本“${entry.title}”？此操作无法撤销。当前项目和服务端任务不会被删除。`)) return;
+    try { await deleteHistory(entry.id); await refreshHistory(); }
+    catch { notify("历史版本删除失败。"); }
+  }
+
+  function exportRecoveryPackage() {
+    const saved = generationCheckpointRef.current;
+    const payload = isProjectReady ? { kind: "project", payload: { version: 1, idea, project, confirmedStages, savedAt: new Date().toISOString(), generationId: generationIdRef.current ?? undefined, draft: projectStatus === "draft" } } : saved ? { kind: "checkpoint", payload: saved } : null;
+    if (!payload) { notify("当前没有可保存的项目或检查点。"); return; }
+    const file = new Blob([JSON.stringify({ format: "fde-recovery", version: 1, ...payload }, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(file);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "FDE-阶段草稿恢复包.json";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify("恢复包已保存；其中不包含模型密钥，阶段草稿仍需评审和完整审计。");
+  }
+
+  async function importRecoveryPackage(file?: File) {
+    if (!file || projectStatus === "generating") return;
+    if (file.size > savedProjectMaxBytes) { notify("恢复包不能超过 4 MB。"); return; }
+    try {
+      const bundle = JSON.parse(await file.text()) as { format?: string; version?: number; kind?: string; payload?: unknown };
+      if (bundle.format !== "fde-recovery" || bundle.version !== 1 || (bundle.kind !== "project" && bundle.kind !== "checkpoint")) throw new Error("请选择有效的 FDE 恢复包。");
+      await restoreHistoryEntry({ id: createGenerationId(), title: "导入版本", idea: "", savedAt: new Date().toISOString(), kind: bundle.kind, payload: bundle.payload });
+    } catch (error) { notify(error instanceof Error ? error.message : "恢复包读取失败。"); }
+  }
+
+  async function reviseRequirements(fromBrief = false) {
+    const changes = fromBrief ? `问题：${project.brief.problem}；方案假设：${project.brief.solution}；目标：${project.brief.goal}；边界：${project.brief.constraints}` : reviewNotes.trim();
+    if (!changes) return;
+    const revisedIdea = `${idea}\n本次修订（替代与其冲突的原始描述）：${changes}`;
+    if (revisedIdea.length > 1000) { notify("修订后输入超过 1000 字，请精简原始想法或修改说明后再生成。"); return; }
+    if (!await archiveCurrent()) return;
+    clearGenerationCheckpoint(); clearSavedProject(); clearSavedDraft();
+    generationCheckpointRef.current = null;
+    generationIdRef.current = null;
+    resetWorkflowControls();
+    setIdea(revisedIdea);
+    setProject(emptyProject(revisedIdea));
+    setProjectStatus("idle");
+    setCanResumeGeneration(false);
+    setConfirmedStages([]);
+    setCompletedStageCount(0);
+    setGenerationMode("blocked");
+    setActiveStage("decompose");
+    setGenerationMessage("修订已保存为新版本输入。请点击生成，重新确认需求；旧方案已保留，不会与新需求混用。");
+    setEditingBrief(false);
+    notify("需求修订已应用，点击生成开始更新方案。");
+  }
+
+  async function generateProject(confirmedGate?: ReviewGate) {
+    if (evaluationComplete) { notify("方案评估已完成，请选择完整工程交付再继续。"); return; }
+    if (pendingGate && confirmedGate !== pendingGate) { notify("请先检查当前阶段，点击阶段确认后继续。"); return; }
     const rawIdea = idea.trim();
     if (rawIdea.length < 6) {
       notify("请至少输入 6 个字，描述你想为谁解决什么问题。");
@@ -925,7 +1100,7 @@ export function FDEWorkbench() {
     let browserCheckpointPersisted = false;
     try {
       const saved = readSavedGeneration();
-      if (saved && saved.idea === rawIdea && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= pipelineBatches.length && saved.checkpoint && typeof saved.checkpoint === "object") {
+      if (saved && saved.idea === rawIdea && Number.isInteger(saved.nextBatch) && saved.nextBatch > 0 && saved.nextBatch <= 24 && saved.checkpoint && typeof saved.checkpoint === "object") {
         checkpoint = saved.checkpoint;
         startBatch = resumeBatchIndex(saved);
         generationId = saved.generationId && /^[A-Za-z0-9_-]{8,128}$/.test(saved.generationId) ? saved.generationId : generationId;
@@ -943,6 +1118,21 @@ export function FDEWorkbench() {
       generationCheckpointRef.current = null;
       if (!clearGenerationCheckpoint()) setPersistenceWarning("旧生成检查点无法从浏览器存储中清除；当前页面会按新想法生成，但刷新前请检查浏览器存储权限。");
     }
+
+    const version = startBatch > 0 ? workflowVersion(checkpoint) : 2;
+    const batches = pipelineFor(version);
+    const boundaryGate = reviewGate(startBatch, version);
+    if (confirmedGate && boundaryGate === confirmedGate) {
+      const meta = isRecord(checkpoint._workflow) ? checkpoint._workflow : {};
+      const continuedDecisions = confirmedGate === "requirements" ? deferUnansweredQuestions(project.decomposition.openQuestions, requirementDecisions) : requirementDecisions;
+      const approvals = Array.isArray(meta.approvals) ? meta.approvals.filter((gate) => gate === "requirements" || gate === "product") : [];
+      checkpoint = { ...checkpoint, _workflow: { ...meta, version, ...(confirmedGate === "requirements" && meta.professionalDelivery === true ? { requirementDecisions: continuedDecisions } : {}), approvals: [...new Set([...approvals, confirmedGate])] } };
+      const saved = { depth: generationDepth, idea: rawIdea, model: modelConfig.model, generationId, nextBatch: startBatch, checkpoint } satisfies SavedGeneration;
+      generationCheckpointRef.current = saved;
+      browserCheckpointPersisted = saveGenerationCheckpoint(saved);
+      setPendingGate(null);
+    }
+    const effectiveConfirmedGate = boundaryGate && pendingReviewGate(startBatch, checkpoint) === null ? boundaryGate : confirmedGate;
 
     const hasCheckpoint = startBatch > 0 && Object.keys(checkpoint).length > 0;
     const savedProject = readSavedProject();
@@ -981,6 +1171,9 @@ export function FDEWorkbench() {
     }
 
     clearGenerationTimers();
+    pauseRef.current = false;
+    setPauseRequested(false);
+    if (!hasCheckpoint) setBatchStats({ durationMs: 0, calls: 0, inputTokens: 0, outputTokens: 0 });
     if (modelTestStatus !== "model") {
       const preflightController = new AbortController();
       generationRequest.current = preflightController;
@@ -1023,17 +1216,18 @@ export function FDEWorkbench() {
       }
     }
 
+    if (!hasCheckpoint && !await archiveCurrent()) return;
     const requestController = new AbortController();
     generationRequest.current = requestController;
     generationIdRef.current = generationId;
-
+    setPendingGate(null);
     setProjectStatus("generating");
     const projectStorageCleared = clearSavedProject();
     const draftStorageCleared = clearSavedDraft();
     if (!projectStorageCleared || !draftStorageCleared) setPersistenceWarning("旧项目副本未能完全清除；当前页面仍会继续生成，但刷新后可能恢复旧版本，请检查浏览器存储权限。");
     setProject(emptyProject(rawIdea));
-    setGenerationStep(pipelineBatches[startBatch]?.phaseIndex ?? 0);
-    setCompletedStageCount(startBatch > 0 ? pipelineBatches[startBatch - 1].completedStageCount : 0);
+    setGenerationStep(batches[startBatch]?.phaseIndex ?? 0);
+    setCompletedStageCount(startBatch > 0 ? batches[startBatch - 1].completedStageCount : 0);
     setGenerationMode("model");
     setGenerationIssues([]);
     setGenerationMessage(startBatch > 0 ? `已恢复前 ${startBatch} 个生成批次，正在从失败位置继续…` : `正在通过 ${modelConfig.model} 启动可恢复的分批生成…`);
@@ -1044,10 +1238,10 @@ export function FDEWorkbench() {
     setCanResumeGeneration(false);
 
     try {
-      for (let batchIndex = startBatch; batchIndex < pipelineBatches.length; batchIndex += 1) {
-        const batch = pipelineBatches[batchIndex];
+      for (let batchIndex = startBatch; batchIndex < batches.length; batchIndex += 1) {
+        const batch = batches[batchIndex];
         setGenerationStep(batch.phaseIndex);
-        setGenerationMessage(`${batch.message}（批次 ${batchIndex + 1} / ${pipelineBatches.length}）`);
+        setGenerationMessage(`${batch.message}（批次 ${batchIndex + 1} / ${batches.length}）`);
         const requestBody = JSON.stringify({
           idea: rawIdea,
           model: modelConfig.model,
@@ -1055,9 +1249,13 @@ export function FDEWorkbench() {
           baseUrl: modelConfig.baseUrl,
           apiKey: modelConfig.apiKey,
           stage: batch.stage,
+          workflowVersion: version,
+          professionalDelivery: startBatch === 0 || (isRecord(checkpoint._workflow) && checkpoint._workflow.professionalDelivery === true),
+          ...(batchIndex === startBatch && effectiveConfirmedGate === "requirements" && isRecord(checkpoint._workflow) && Array.isArray(checkpoint._workflow.requirementDecisions) ? { requirementDecisions: checkpoint._workflow.requirementDecisions } : {}),
+          ...(batchIndex === startBatch && effectiveConfirmedGate ? { confirmedGate: effectiveConfirmedGate } : {}),
           generationId,
           nextBatch: batchIndex + 1,
-          ...(batch.stage === "engineering-document" ? { documentIndex: batch.documentIndex } : {}),
+          ...(batch.stage === "engineering-document" ? { documentIndex: "documentIndex" in batch ? batch.documentIndex : undefined } : {}),
           ...(!serverCheckpointPersisted ? { checkpoint } : {}),
         });
         let response: Response | null = null;
@@ -1080,7 +1278,7 @@ export function FDEWorkbench() {
           const batchController = new AbortController();
           const abortFromParent = () => batchController.abort();
           requestController.signal.addEventListener("abort", abortFromParent, { once: true });
-          const timeout = window.setTimeout(() => batchController.abort(), 150_000);
+          const timeout = window.setTimeout(() => batchController.abort(), BATCH_TIMEOUT_MS);
           try {
             response = await fetch("/api/generate", {
               method: "POST",
@@ -1091,7 +1289,7 @@ export function FDEWorkbench() {
             });
             data = await response.json().catch(() => ({})) as typeof data;
           } catch (error) {
-            if (!requestController.signal.aborted && batchController.signal.aborted) throw new Error("当前批次请求超过 150 秒，已保留检查点，请稍后继续。");
+            if (!requestController.signal.aborted && batchController.signal.aborted) throw new Error("当前批次请求超过 420 秒，已保留检查点，请稍后继续。");
             throw error;
           } finally {
             window.clearTimeout(timeout);
@@ -1111,9 +1309,13 @@ export function FDEWorkbench() {
           generationIdRef.current = generationId;
           serverCheckpointPersisted = data.checkpointPersisted === true;
           checkpoint = data.checkpoint;
+          const meta = isRecord(checkpoint._workflow) ? checkpoint._workflow : {};
+          const metrics = Array.isArray(meta.metrics) ? meta.metrics.filter(isRecord) : [];
+          const calls = metrics.flatMap((metric) => Array.isArray(metric.calls) ? metric.calls.filter(isRecord) : []);
+          setBatchStats({ durationMs: metrics.reduce((total, metric) => total + (typeof metric.durationMs === "number" ? metric.durationMs : 0), 0), calls: calls.length, inputTokens: calls.reduce((total, call) => total + (typeof call.inputTokens === "number" ? call.inputTokens : 0), 0), outputTokens: calls.reduce((total, call) => total + (typeof call.outputTokens === "number" ? call.outputTokens : 0), 0) });
           const completed = typeof data.completedStageCount === "number" ? data.completedStageCount : batch.phaseIndex + 1;
           setCompletedStageCount(completed);
-          const savedCheckpoint = { idea: rawIdea, model: modelConfig.model, generationId, nextBatch: batchIndex + 1, checkpoint } satisfies SavedGeneration;
+          const savedCheckpoint = { depth: generationDepth, idea: rawIdea, model: modelConfig.model, generationId, nextBatch: batchIndex + 1, checkpoint } satisfies SavedGeneration;
           const checkpointSaved = saveGenerationCheckpoint(savedCheckpoint);
           generationCheckpointRef.current = savedCheckpoint;
           browserCheckpointPersisted = checkpointSaved;
@@ -1137,13 +1339,18 @@ export function FDEWorkbench() {
             } else {
               setPersistenceWarning("本机项目和检查点都无法持久化；当前页面结果仍可导出，请勿刷新。");
             }
+            await archiveProject({ version: 1, idea: rawIdea, project: data.project, confirmedStages: [], savedAt: new Date().toISOString(), generationId });
+            setImpactPending(false);
             setGenerationIssues([]);
             setProject(data.project);
+            setActiveStage("docs");
             setProjectStatus("ready");
             setGenerationStep(generationPhases.length);
             setCompletedStageCount(generationPhases.length);
-            setGenerationMessage(savedProject
-              ? `项目落地包已由 ${modelConfig.model} 分批生成并通过开发准入审计，等待你确认第一阶段。`
+            setGenerationMessage(data.project.deliveryReview?.semantic.failureReason
+              ? "方案文档已生成并通过结构检查；部分语义审计证据待人工核查。可以直接下载待评审方案，相关记录已附在包内。" + (savedProject ? "" : " 本机保存失败，请立即下载保存。")
+              : savedProject
+              ? `项目落地包已由 ${modelConfig.model} 分批生成并通过开发准入审计，等待你评审并确认交付基线。`
               : checkpointSaved
                 ? `项目落地包已由 ${modelConfig.model} 分批生成并通过开发准入审计，但浏览器存储空间不足；完整检查点已保留，请先导出或清理空间。`
                 : `项目落地包已由 ${modelConfig.model} 分批生成并通过开发准入审计，但浏览器无法保存项目或检查点；请立即导出结果并清理浏览器存储空间。`);
@@ -1156,16 +1363,33 @@ export function FDEWorkbench() {
                 : `${data.project.title} 已生成，但本机无法保存；请立即导出结果。`);
             return;
           }
+          const next = batchIndex + 1;
+          const gate = reviewGate(next, version);
+          const evaluationDone = generationDepth === "evaluation" && next === 7;
+          if (gate || evaluationDone || pauseRef.current) {
+            setProject(checkpointPreview(savedCheckpoint));
+            setProjectStatus(gate ? "review" : "paused");
+            setPendingGate(gate);
+            setCanResumeGeneration(true);
+            setActiveStage(gate === "product" ? "mvp" : evaluationDone ? "tech" : "decompose");
+            setGenerationMessage(gate === "requirements" ? "需求草稿已完成，请核对事实、目标、角色、范围和待确认问题；确认后生成流程与 MVP。" : gate === "product" ? "产品草稿已完成，请核对流程、功能和页面；确认后生成技术方案。" : evaluationDone ? "方案评估已完成，可保存草稿；选择完整工程交付后继续生成契约和文档。" : "已在当前批次完成后暂停，检查点已保留，可以继续生成。");
+            pauseRef.current = false;
+            setPauseRequested(false);
+            await archiveCheckpoint(savedCheckpoint);
+            return;
+          }
           continue;
         }
 
         const resumable = batchIndex > 0 && generationCheckpointRef.current?.idea === rawIdea;
         const message = [data.error ?? "当前批次生成失败。", resumable ? browserCheckpointPersisted || serverCheckpointPersisted ? `已保留前 ${batchIndex} 个通过校验的批次，再次点击可从这里继续。` : `前 ${batchIndex} 个批次仅保留在当前页面内，请勿刷新，修复配置后立即继续。` : "当前没有可恢复的检查点，请重新开始。"].join(" ");
+        if (resumable && generationCheckpointRef.current) setProject(checkpointPreview(generationCheckpointRef.current));
         setProjectStatus("error");
         setGenerationMode(data.mode === "local" ? "blocked" : "error");
         setGenerationIssues(data.issues ?? []);
         setGenerationMessage(message);
         setCanResumeGeneration(resumable);
+        setActiveStage(stages[batch.phaseIndex].id);
         if (data.mode === "local") {
           setModelTestStatus("local");
           setModelTestMessage(data.error ?? "未检测到可调用的真实模型。");
@@ -1187,6 +1411,7 @@ export function FDEWorkbench() {
       if (requestController.signal.aborted) return;
       const message = error instanceof Error ? error.message : "无法连接 FDE 服务端。";
       const resumable = generationCheckpointRef.current?.idea === rawIdea && Object.keys(generationCheckpointRef.current.checkpoint).length > 0;
+      if (resumable && generationCheckpointRef.current) setProject(checkpointPreview(generationCheckpointRef.current));
       setProjectStatus("error");
       setGenerationMode("error");
       setGenerationMessage(`${message} ${resumable ? browserCheckpointPersisted || serverCheckpointPersisted ? "已保留最后一个通过校验的检查点，再次点击可继续。" : "最后一个检查点仅保留在当前页面内，请勿刷新并先修复浏览器存储。" : "当前没有可恢复的检查点，请重新开始。"}`);
@@ -1198,8 +1423,9 @@ export function FDEWorkbench() {
     }
   }
 
-  function resetForNewGeneration() {
-    const previousGenerationId = generationIdRef.current;
+  async function resetForNewGeneration() {
+    if (!await archiveCurrent()) return;
+    resetWorkflowControls();
     clearGenerationTimers();
     generationRequest.current?.abort();
     generationRequest.current = null;
@@ -1210,7 +1436,7 @@ export function FDEWorkbench() {
     generationIdRef.current = null;
     generationCheckpointRef.current = null;
     setPersistenceWarning(storageCleared ? "" : "浏览器无法完全清除上一次生成结果；当前页面已重置，但刷新后可能恢复旧数据，请检查浏览器存储权限。");
-    requestServerGenerationDeletion(previousGenerationId);
+    // Starting a new version preserves the server task for recovery.
     setProject(emptyProject(idea));
     setProjectStatus("idle");
     setGenerationStep(0);
@@ -1218,12 +1444,12 @@ export function FDEWorkbench() {
     setGenerationMode("blocked");
     setGenerationIssues([]);
     setCanResumeGeneration(false);
-    setGenerationMessage("已清除上一次生成结果和检查点，请修改或重新输入想法后重新生成。");
+    setGenerationMessage("旧版本已保留在项目历史中，请修改或重新输入想法后生成新版本。");
     setConfirmedStages([]);
     setEditingBrief(false);
     setActiveStage("decompose");
     setActivePrototype("overview");
-    notify("已清除上一次生成结果，请重新输入或修改后生成。");
+    notify("旧版本已保存，可开始生成新版本。");
     window.requestAnimationFrame(() => {
       const input = document.getElementById("idea-input") as HTMLTextAreaElement | null;
       input?.focus();
@@ -1231,8 +1457,9 @@ export function FDEWorkbench() {
     });
   }
 
-  function resetProject() {
-    const previousGenerationId = generationIdRef.current;
+  async function resetProject() {
+    if (!await archiveCurrent()) return;
+    resetWorkflowControls();
     clearGenerationTimers();
     generationRequest.current?.abort();
     generationRequest.current = null;
@@ -1243,7 +1470,7 @@ export function FDEWorkbench() {
     generationIdRef.current = null;
     generationCheckpointRef.current = null;
     setPersistenceWarning(storageCleared ? "" : "浏览器无法完全清除旧数据；当前页面已创建空白项目，但刷新后可能恢复旧数据，请检查浏览器存储权限。");
-    requestServerGenerationDeletion(previousGenerationId);
+    // Starting a new version preserves the server task for recovery.
     setIdea("");
     setProject(emptyProject());
     setProjectStatus("idle");
@@ -1266,25 +1493,18 @@ export function FDEWorkbench() {
       notify("当前内容尚未通过开发准入审计，请先重新审计修改。");
       return;
     }
-    if (activeStageIndex !== firstUnconfirmedStageIndex) {
-      notify(`请先按顺序确认${stages[firstUnconfirmedStageIndex]?.label ?? "前置阶段"}。`);
-      return;
-    }
-    const currentStage = activeStage;
-    setConfirmedStages((current) => current.includes(currentStage) ? current : [...current, currentStage]);
+    if (activeStage !== "docs") { setActiveStage("docs"); return; }
+    if (professionalBlockers.length) { notify("请先处理专业交付评审中的阻断项。"); return; }
+    if (project.deliveryReview) setProject((current) => ({ ...current, deliveryReview: { ...current.deliveryReview!, approvals: { ...current.deliveryReview!.approvals, confirmedAt: new Date().toISOString() } } }));
+    setConfirmedStages(stages.map((stage) => stage.id));
     setEditingBrief(false);
-    if (activeStageIndex < stages.length - 1) {
-      const nextStage = stages[activeStageIndex + 1];
-      setActiveStage(nextStage.id);
-      notify(`${stages[activeStageIndex].label}已确认，进入${nextStage.label}。`);
-    } else {
-      setProjectStatus("ready");
-      notify("全部阶段已确认，可以导出 Markdown 工程文档包。");
-    }
+    notify("交付基线已确认，可以导出正式工程交付包。");
   }
 
   function updateBrief(field: keyof Project["brief"], value: string) {
-    setProject((current) => { const next = { ...current, brief: { ...current.brief, [field]: value } }; delete next.readiness; return next; });
+    if (!impactPending) void archiveCurrent();
+    setImpactPending(true);
+    setProject((current) => { const next = { ...current, brief: { ...current.brief, [field]: value } }; delete next.readiness; delete next.deliveryReview; return next; });
     setProjectStatus("draft");
     setConfirmedStages([]);
     const projectCleared = clearSavedProject();
@@ -1292,7 +1512,13 @@ export function FDEWorkbench() {
     if (!projectCleared || !draftCleared) setPersistenceWarning("旧项目副本未能完全清除；本次编辑仍在当前页面和草稿中，但刷新后可能恢复旧版本，请检查浏览器存储权限。");
   }
 
+  function updateDeliveryReview(review: DeliveryReview) {
+    setProject((current) => ({ ...current, deliveryReview: review }));
+    setConfirmedStages([]);
+  }
+
   function reAuditDraft() {
+    if (impactPending) { notify("需求已修改，流程、功能、原型和工程方案需要更新；请点击同步更新下游方案。"); return; }
     try {
       const readiness = auditProject(project);
       setProject((current) => ({ ...current, readiness }));
@@ -1302,7 +1528,7 @@ export function FDEWorkbench() {
       if (readiness.status === "ready") {
         const draftCleared = clearSavedDraft();
         setPersistenceWarning(draftCleared ? "" : "审计已通过，但旧草稿副本无法清除；当前页面结果可继续使用，请检查浏览器存储权限。");
-        notify(draftCleared ? "修改已通过自动审计，请从需求拆解开始按顺序确认。" : "修改已通过审计，但旧草稿清除失败。");
+        notify(draftCleared ? "修改已通过自动审计，请评审各阶段后确认交付基线。" : "修改已通过审计，但旧草稿清除失败。");
       } else {
         notify("修改仍包含审计问题，请根据开发准入审查结果继续修订。");
       }
@@ -1311,19 +1537,20 @@ export function FDEWorkbench() {
     }
   }
 
-  async function exportMarkdownPackage() {
-    if (!canExport) {
-      notify("项目尚未通过开发准入审查，不能导出 Markdown 工程文档包。");
+  async function exportMarkdownPackage(purpose: "formal" | "review" = "formal") {
+    if (purpose === "review" && (!canDownloadReview || impactPending)) { notify("请先完成文档生成；需求修改后请更新方案再下载。"); return; }
+    if (purpose === "formal" && !canExport) {
+      notify("项目尚未通过开发准入审查，不能导出工程交付包。");
       return;
     }
     try {
-      const files = createMarkdownDocuments(project);
+      const files = createMarkdownDocuments(project, { purpose });
       const blob = createMarkdownZip(files);
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
       const safeTitle = project.title.replace(/[\\/:*?"<>|]+/g, "-").trim() || "fde-project";
-      link.download = `${safeTitle}-FDE工程文档包.zip`;
+      link.download = `${safeTitle}-${purpose === "review" ? "方案草稿-待技术评审" : "FDE工程文档包"}.zip`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -1331,7 +1558,7 @@ export function FDEWorkbench() {
       // object URL. Immediate revocation can cancel downloads in Safari and
       // in embedded browser surfaces.
       window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
-      notify(`Markdown 工程文档包已导出，共 ${files.length} 个文件。`);
+      notify(`${purpose === "review" ? "方案已下载，可交给开发人员评审" : "正式工程交付包已导出"}，共 ${files.length} 个文件。`);
     } catch {
       notify("Markdown 工程文档包生成失败，请稍后重试。");
     }
@@ -1351,20 +1578,24 @@ export function FDEWorkbench() {
     }
   }
 
-  function handleIdeaChange(nextIdea: string) {
+  async function handleIdeaChange(nextIdea: string) {
     if (projectStatus === "generating") return;
+    const editSequence = ++ideaEditSequence.current;
+    if ((isProjectReady || hasStagePreview || projectStatus === "error") && !await archiveCurrent()) return;
+    if (editSequence !== ideaEditSequence.current) return;
     setIdea(nextIdea);
+    setGenerationStep(0);
+    setCompletedStageCount(0);
 
     // The idea is the identity of the generated package. Never leave a
     // previously generated or failed package attached to a new idea, or the
     // user could review/export a package for different input.
-    if (isProjectReady || projectStatus === "error") {
-      const previousGenerationId = generationIdRef.current;
+    if (isProjectReady || projectStatus === "error" || hasStagePreview) {
+      resetWorkflowControls();
       const checkpointCleared = clearGenerationCheckpoint();
       const projectCleared = clearSavedProject();
       const draftCleared = clearSavedDraft();
       const storageCleared = checkpointCleared && projectCleared && draftCleared;
-      if (previousGenerationId) requestServerGenerationDeletion(previousGenerationId);
       generationIdRef.current = null;
       generationCheckpointRef.current = null;
       setCanResumeGeneration(false);
@@ -1377,7 +1608,7 @@ export function FDEWorkbench() {
       setActiveStage("decompose");
       setActivePrototype("overview");
       setEditingBrief(false);
-      setGenerationMessage("项目想法已修改，旧项目已清空，请重新生成。");
+      setGenerationMessage("项目想法已修改，旧版本保留在项目历史中，请重新生成。");
     } else {
       const checkpointCleared = clearGenerationCheckpoint();
       const projectCleared = clearSavedProject();
@@ -1396,12 +1627,12 @@ export function FDEWorkbench() {
           <div><h1>FDE助手</h1><p>From idea to build</p></div>
         </div>
 
-        <button className="new-project" type="button" onClick={resetProject}><span>＋</span> 新建项目</button>
+        <button className="new-project" type="button" onClick={() => void resetProject()} disabled={projectStatus === "generating"}><span>＋</span> 新建项目</button>
 
         <p className="rail-label">项目工作流</p>
         <nav className="stage-nav" aria-label="项目工作流阶段">
           {stages.map((stage, index) => (
-            <button className={`stage-button ${activeStage === stage.id ? "is-active" : ""}`} key={stage.id} type="button" onClick={() => setActiveStage(stage.id)} disabled={!isProjectReady || index > firstUnconfirmedStageIndex}>
+            <button className={`stage-button ${activeStage === stage.id ? "is-active" : ""}`} key={stage.id} type="button" onClick={() => setActiveStage(stage.id)} disabled={!canViewStage(stage.id)}>
               <span className="stage-index">{String(index + 1).padStart(2, "0")}</span>
               <span className="stage-name">{stage.label}</span>
               <span className="stage-hint">{stage.hint}</span>
@@ -1436,7 +1667,7 @@ export function FDEWorkbench() {
       <main className="main-canvas">
         <header className="topbar">
           <div className="breadcrumbs"><span>我的项目</span><b>›</b><strong>{isProjectReady ? project.title : "新项目"}</strong><span className={`project-status status-${projectStatus}`}>{statusText}</span></div>
-          <div className="top-actions"><button className="ghost-button" type="button" onClick={copySummary} disabled={!isProjectReady}>复制摘要</button><button className="export-button markdown-export-button" type="button" onClick={exportMarkdownPackage} disabled={!canExport}>↓ 导出 Markdown 包</button></div>
+          <div className="top-actions"><button className="ghost-button" type="button" onClick={exportRecoveryPackage} disabled={!isProjectReady && !generationCheckpointRef.current}>保存草稿 / 恢复包</button><label className="ghost-button recovery-import">导入恢复包<input type="file" accept="application/json,.json" onChange={(event) => void importRecoveryPackage(event.target.files?.[0])} disabled={projectStatus === "generating"} /></label><button className="ghost-button" type="button" onClick={copySummary} disabled={!isProjectReady}>复制摘要</button><button className="export-button markdown-export-button" type="button" onClick={() => void exportMarkdownPackage(canExport ? "formal" : "review")} disabled={!canDownloadReview || impactPending}>↓ {canExport ? "导出工程交付包" : "下载方案（待技术评审）"}</button>{!canExport ? <span className="export-hint">{impactPending ? "需求变更待更新" : !canDownloadReview ? "文档生成完成后可下载" : professionalBlockers.length ? "技术事项由开发人员评审，不影响下载方案" : "可先下载方案交给开发人员"}</span> : null}</div>
         </header>
 
         <div className="content-wrap">
@@ -1450,27 +1681,38 @@ export function FDEWorkbench() {
               <h3>从你的想法开始</h3>
               <p>先不用考虑技术怎么实现，只要告诉我你想为谁解决什么问题。</p>
               <textarea id="idea-input" className="idea-input" value={idea} maxLength={1000} disabled={projectStatus === "generating"} onChange={(event) => handleIdeaChange(event.target.value)} placeholder="例如：我想做一个帮助小团队管理客户跟进的工具……" aria-label="输入你的软件想法" />
-              <div className="idea-footer"><span className="idea-meta">{idea.length} / 1000 字 · {projectStatus === "generating" ? "正在分批生成并保存检查点" : isProjectReady ? generationModeLabel : activeModelLabel}</span><button className="generate-button" type="button" onClick={generateProject} disabled={projectStatus === "generating"}>{projectStatus === "generating" ? "正在生成当前批次…" : canResumeGeneration ? "从检查点继续生成  ↗" : "生成项目落地包  ↗"}</button></div>
+              <label className="depth-choice">生成深度<select aria-label="生成深度" value={generationDepth} disabled={projectStatus === "generating"} onChange={(event) => setGenerationDepth(event.target.value as GenerationDepth)}><option value="evaluation">方案评估：需求、MVP、原型与技术风险</option><option value="delivery">完整工程交付：契约、测试、任务与正式文档</option></select></label>
+              <div className="idea-footer"><span className="idea-meta">{idea.length} / 1000 字 · {projectStatus === "generating" ? "正在分批生成并保存检查点" : isProjectReady ? generationModeLabel : activeModelLabel}</span><button className="generate-button" type="button" onClick={() => void generateProject()} disabled={projectStatus === "generating" || pendingGate !== null || evaluationComplete}>{projectStatus === "generating" ? "正在生成当前批次…" : evaluationComplete ? "选择完整工程交付后继续" : canResumeGeneration ? "从检查点继续生成  ↗" : "生成项目落地包  ↗"}</button></div>
             </div>
             <p className="input-note">请只输入真实业务背景和目标。系统不内置项目样例，也不会在模型不可用时生成演示数据。</p>
           </section>
 
+          <section className="current-task" aria-label="当前任务"><div><span className="eyebrow">当前任务</span><h3>{impactPending ? "需求已变更，更新下游方案" : pendingGate ? pendingGate === "requirements" ? "需求草稿已生成，等待确认" : "产品方案已生成，等待确认" : evaluationComplete ? "方案评估已完成" : projectStatus === "generating" ? "正在生成并保存检查点" : canExport ? "当前版本可以交付" : isProjectReady ? "方案已生成，可以下载分享" : projectStatus === "error" || projectStatus === "paused" ? completedStageCount > 0 ? "检查点已保留，可继续生成" : "生成暂停，请检查输入或配置" : "输入业务背景，开始项目"}</h3><p>{pendingGate === "requirements" ? "可以直接按现有信息继续；有需要修改的地方，用自己的话补充即可。" : pendingGate === "product" ? "核对核心流程、MVP 与原型，确认后进入工程设计。" : impactPending ? "更新后的方案需要重新审计，才能确认交付。" : isProjectReady ? canExport ? "交付基线已确认，可下载文档、契约、验收与评审附件。" : professionalBlockers.length ? "你可以先下载方案，技术检查和风险验证交给开发人员处理。" : "可以下载方案；正式交付可由开发人员进一步确认。" : evaluationComplete ? "可浏览评估结果；切换为完整工程交付后继续。" : "生成过程会在关键决策点暂停，请确认后继续。"}</p></div>{projectStatus === "error" && canResumeGeneration ? <button className="confirm-button" type="button" onClick={() => void generateProject()}>重试当前批次 →</button> : pendingGate ? <button className="confirm-button" type="button" onClick={() => document.getElementById("stage-review")?.scrollIntoView({ behavior: "smooth", block: "start" })}>前往阶段确认 →</button> : isProjectReady ? <button className="confirm-button" type="button" onClick={() => { setActiveStage("docs"); setDeliveryTab("review"); }}>{canExport ? "查看交付记录" : "下载与分享方案 →"}</button> : null}</section>
+
           <section className={`generation-panel generation-${projectStatus}`} aria-label="生成状态" aria-live="polite">
-            <div className="generation-head"><div><span className="eyebrow">WORKFLOW STATUS</span><strong>{projectStatus === "generating" ? "正在生成可执行项目包" : projectStatus === "idle" ? "等待你的输入" : projectStatus === "error" ? "未生成项目包" : "项目包已就绪"}</strong><p>{generationMessage}</p>{persistenceWarning ? <p className="generation-persistence-warning" role="alert">{persistenceWarning}</p> : null}</div><div className="generation-meta"><span className={`generation-mode generation-mode-${generationMode}`}>{generationModeLabel}</span><span className="generation-count">{completedStageCount} / {stages.length} 阶段</span></div></div>
+            <div className="generation-head"><div><span className="eyebrow">WORKFLOW STATUS</span><strong>{projectStatus === "generating" ? "正在生成可执行项目包" : projectStatus === "idle" ? "等待你的输入" : projectStatus === "error" ? "生成暂停或失败" : hasStagePreview ? "阶段草稿已保存" : "项目包已就绪"}</strong><p>{generationMessage}</p>{persistenceWarning ? <p className="generation-persistence-warning" role="alert">{persistenceWarning}</p> : null}</div><div className="generation-meta"><span className={`generation-mode generation-mode-${generationMode}`}>{generationModeLabel}</span><span className="generation-count">{completedStageCount} / {stages.length} 阶段</span></div></div>
+            {batchStats.calls > 0 ? <details className="runtime-details"><summary>查看运行详情</summary><p className="generation-stats">已完成批次耗时 {Math.round(batchStats.durationMs / 1000)} 秒 · 模型调用 {batchStats.calls} 次 · 已报告输入 / 输出 tokens：{batchStats.inputTokens} / {batchStats.outputTokens}（未报告 usage 的调用不计入）</p></details> : null}
             <div className="generation-track"><span style={{ width: `${(completedStageCount / stages.length) * 100}%` }} /></div>
-            <div className="generation-phases">{generationPhases.map((phase, index) => { const phaseState = projectStatus === "generating" ? index < generationStep ? "is-done" : index === generationStep ? "is-current" : "" : isProjectReady ? "is-done" : ""; return <div className={`generation-phase ${phaseState}`} key={phase.label}><span>{phaseState === "is-done" ? "✓" : String(index + 1).padStart(2, "0")}</span>{phase.label}</div>; })}</div>
+            <div className="generation-phases">{generationPhases.map((phase, index) => { const phaseState = projectStatus === "generating" ? index < generationStep ? "is-done" : index === generationStep ? "is-current" : "" : isProjectReady || index < completedStageCount ? "is-done" : ""; return <div className={`generation-phase ${phaseState}`} key={`phase-${index}-${phase.label}`}><span>{phaseState === "is-done" ? "✓" : String(index + 1).padStart(2, "0")}</span>{phase.label}</div>; })}</div>
           </section>
 
-          {serverRecoveryJobs.length > 0 ? <section className="server-recovery-card" aria-label="服务端可恢复任务"><div><span className="eyebrow">SERVER RECOVERY</span><h3>发现可恢复的历史任务</h3><p>请选择要恢复的任务；系统不会自动覆盖当前输入或项目。</p></div><div className="server-recovery-list">{serverRecoveryJobs.map((job) => <div className="server-recovery-item" key={job.generationId}><div><strong>{job.idea}</strong><span>{job.status === "succeeded" ? "已完成项目" : job.status === "running" ? "处理中" : "失败检查点"} · {job.model}</span>{job.error ? <small>{job.error}</small> : null}</div><button className="ghost-button" type="button" onClick={() => void restoreServerGeneration(job.generationId)} disabled={serverRecoveryLoading}>{serverRecoveryLoading ? "读取中…" : job.status === "succeeded" ? "恢复项目" : "恢复检查点"}</button></div>)}</div><button className="text-button" type="button" onClick={() => setServerRecoveryJobs([])} disabled={serverRecoveryLoading}>忽略这些任务</button></section> : null}
+          {projectStatus === "generating" ? <div className="workflow-controls"><button className="ghost-button" type="button" disabled={pauseRequested} onClick={() => { pauseRef.current = true; setPauseRequested(true); }}>{pauseRequested ? "当前批次完成后暂停…" : "完成当前批次后暂停"}</button></div> : null}
+          {pendingGate ? <section id="stage-review" className="review-gate" aria-label="阶段确认"><h3>{pendingGate === "requirements" ? "看看是否符合你的想法" : "看看功能范围是否合适"}</h3><p>没有需要修改的地方，直接继续。有想补充的内容，用自己的话写在下面即可。</p><textarea aria-label="阶段补充说明" value={reviewNotes} maxLength={500} onChange={(event) => setReviewNotes(event.target.value)} placeholder="可选：例如主要给谁用、想增加什么功能、不需要哪些内容……" /><div className="stage-action-buttons">{reviewNotes.trim() ? <button className="confirm-button" type="button" onClick={() => void reviseRequirements()}>按我的补充更新方案 →</button> : <button className="confirm-button" type="button" onClick={() => void generateProject(pendingGate)}>按现有信息继续 →</button>}</div><p className="data-boundary-note">未明确的信息会保留为待确认事项，不会作为你已确认的事实。</p></section> : null}
+          {impactPending ? <section className="review-gate" role="status"><h3>需求已变更，下游方案待更新</h3><p>需要复核：角色与场景、核心流程、MVP 功能、原型、技术选型、接口与数据模型、测试、任务和文档。当前版本不能作为正式交付导出。</p><button className="confirm-button" type="button" onClick={() => void reviseRequirements(true)}>同步更新下游方案</button></section> : null}
+          <details className="project-history" aria-label="项目历史"><summary>项目历史与版本 · {historyEntries.length} 个记录</summary><p>新建、重新生成和阶段暂停会保留版本；历史保存在当前设备浏览器中。</p>{historyError ? <p role="alert">{historyError}</p> : null}{historyEntries.length ? historyEntries.map((entry) => <div className="history-row" key={entry.id}><div><strong>{entry.title}</strong><small>{new Date(entry.savedAt).toLocaleString("zh-CN")} · {entry.kind === "project" ? "项目版本" : "阶段检查点"}</small></div><button className="ghost-button" type="button" disabled={projectStatus === "generating"} onClick={() => void restoreHistoryEntry(entry)}>恢复</button><button className="text-button" type="button" onClick={() => void removeHistoryEntry(entry)}>删除版本</button></div>) : <p>尚无历史版本。</p>}</details>
+          {serverRecoveryJobs.length > 0 ? <details className="server-recovery-card" aria-label="服务端可恢复任务"><summary>可恢复任务 · {serverRecoveryJobs.length} 个</summary><div><span className="eyebrow">SERVER RECOVERY</span><h3>发现可恢复的历史任务</h3><p>请选择要恢复的任务；系统不会自动覆盖当前输入或项目。</p></div><div className="server-recovery-list">{serverRecoveryJobs.map((job) => <div className="server-recovery-item" key={job.generationId}><div><strong>{job.idea}</strong><span>{job.status === "succeeded" ? "已完成项目" : job.status === "running" ? "处理中" : job.status === "paused" ? "已暂停检查点" : "失败检查点"} · {job.model}</span>{job.error ? <small>{job.error}</small> : null}</div><button className="ghost-button" type="button" onClick={() => void restoreServerGeneration(job.generationId)} disabled={serverRecoveryLoading || projectStatus === "generating"}>{serverRecoveryLoading ? "读取中…" : job.status === "succeeded" ? "恢复项目" : "恢复检查点"}</button></div>)}</div><button className="text-button" type="button" onClick={() => setServerRecoveryJobs([])} disabled={serverRecoveryLoading || projectStatus === "generating"}>忽略这些任务</button></details> : null}
 
           <div className="progress-strip" aria-label="项目生成进度">
-            {stages.map((stage, index) => <button className={`progress-item ${index < completedStageCount ? "is-done" : ""} ${activeStage === stage.id ? "is-active" : ""}`} key={stage.id} type="button" onClick={() => setActiveStage(stage.id)} disabled={!isProjectReady || index > firstUnconfirmedStageIndex}><span className="progress-number">{index < completedStageCount ? "✓" : index + 1}</span><span>{stage.label}</span></button>)}
+            {stages.map((stage, index) => <button className={`progress-item ${index < completedStageCount ? "is-done" : ""} ${activeStage === stage.id ? "is-active" : ""}`} key={stage.id} type="button" onClick={() => setActiveStage(stage.id)} disabled={!canViewStage(stage.id)}><span className="progress-number">{index < completedStageCount ? "✓" : index + 1}</span><span>{stage.label}<small>{impactPending && stage.id !== "brief" ? "需更新" : confirmedStages.includes(stage.id) ? "已确认" : projectStatus === "error" && index < completedStageCount ? "草稿已保存" : canViewStage(stage.id) ? "待评审" : projectStatus === "generating" && index === completedStageCount ? "生成中" : "未开始"}</small></span></button>)}
           </div>
 
+          {canDownloadReview && activeStage === "docs" ? <nav className="delivery-tabs" aria-label="交付工作区"><button type="button" aria-pressed={deliveryTab === "documents"} onClick={() => setDeliveryTab("documents")}>工程文档</button><button type="button" aria-pressed={deliveryTab === "review"} onClick={() => setDeliveryTab("review")}>下载与分享</button></nav> : null}
           <div className="report-grid">
-            <section className="report-card">{projectStatus === "idle" ? renderEmptyStage() : projectStatus === "generating" ? renderGeneratingStage(generationStep) : projectStatus === "error" ? <ErrorStage message={generationMessage} issues={generationIssues} hasCheckpoint={completedStageCount > 0} onReset={resetForNewGeneration} /> : <><div className="data-boundary-note report-source-note">来源：客户本次输入 + {project.provenance?.label ?? "模型响应"}；未连接外部业务数据，所有结论都需客户确认。</div>{renderStage(activeStage, project, selectedPrototype, activePrototype, setActivePrototype, confirmedStages)}</>}
-              {editingBrief && isProjectReady && activeStage === "brief" ? <section className="editor-card" aria-label="编辑项目说明"><div className="section-title"><h4>编辑项目说明</h4><span>LOCAL DRAFT</span></div><div className="editor-grid">{(["problem", "solution", "goal", "constraints"] as const).map((field) => <label key={field}><span>{field === "problem" ? "要解决的问题" : field === "solution" ? "解决方案假设" : field === "goal" ? "第一阶段目标" : "边界与原则"}</span><textarea value={project.brief[field]} onChange={(event) => updateBrief(field, event.target.value)} /></label>)}</div><div className="stage-action-buttons"><button className="ghost-button" type="button" onClick={() => { setEditingBrief(false); notify("项目说明修改已保存为本地草稿，请重新审计后继续。"); }}>完成编辑</button><button className="confirm-button" type="button" onClick={reAuditDraft}>重新审计修改</button></div></section> : null}
-              {isProjectReady ? <div className="stage-actions"><div><span>当前阶段 {activeStageIndex + 1} / {stages.length}</span><strong>{confirmedStages.includes(activeStage) ? "本阶段已确认" : project.readiness?.status !== "ready" ? "请先重新审计" : "等待你的确认"}</strong></div><div className="stage-action-buttons">{activeStage === "brief" ? <button className="ghost-button" type="button" onClick={() => setEditingBrief((current) => !current)}>{editingBrief ? "收起编辑" : "编辑项目说明"}</button> : null}<button className="confirm-button" type="button" onClick={confirmStage} disabled={!canConfirmActiveStage} title={project.readiness?.status !== "ready" ? "请先重新审计当前修改" : activeStageIndex !== firstUnconfirmedStageIndex ? "请按顺序确认阶段" : undefined}>{activeStageIndex === stages.length - 1 ? "确认交付包" : "确认本阶段并继续 →"}</button></div></div> : null}
+            <section className="report-card">{projectStatus === "idle" ? renderEmptyStage() : projectStatus === "generating" ? renderGeneratingStage(generationStep) : projectStatus === "error" && !canViewStage(activeStage) ? <ErrorStage message={generationMessage} issues={generationIssues} hasCheckpoint={completedStageCount > 0} onReset={resetForNewGeneration} onResume={() => void generateProject()} /> : <><div className="data-boundary-note report-source-note">来源：客户本次输入 + {project.provenance?.label ?? "模型响应"}；未连接外部业务数据。<strong className="report-review-state">{impactPending ? "当前版本需更新" : confirmedStages.includes(activeStage) ? "当前阶段已确认" : "当前阶段待评审"}</strong></div>{hasStagePreview ? <p className="data-boundary-note">阶段草稿 · 已完成批次校验，尚未通过完整交付审计。</p> : null}{activeStage === "docs" && canDownloadReview && deliveryTab === "review" ? <><section className="simple-handoff"><h3>{isProjectReady ? "你的方案已经整理好了" : "文档已生成，可先下载待审计草稿"}</h3><p>先看看目标用户、核心功能和范围是否符合你的想法，再下载整个方案包交给开发人员。你不需要填写技术表格。</p><button className="confirm-button" type="button" disabled={impactPending} onClick={() => void exportMarkdownPackage("review")}>下载方案，交给开发人员 →</button><p className="data-boundary-note">下载包会标注“待技术评审”，并附上开发人员需要处理的检查清单。它不是已验证的上线成果。</p></section>{isProjectReady && !project.deliveryReview ? <p>当前项目没有新版专业评审记录，可以先下载方案供开发人员评审。</p> : null}</> : renderStage(activeStage, project, selectedPrototype, activePrototype, setActivePrototype, confirmedStages)}</>}
+              {isProjectReady && activeStage === "docs" && deliveryTab === "review" ? <details className="expert-review"><summary>开发人员入口：技术检查与正式交付确认</summary><p className="data-boundary-note">以下内容由开发人员或技术负责人处理。普通用户可以直接下载上方方案包。</p><DeliveryReviewPanel project={project} onChange={updateDeliveryReview} /><button className="confirm-button" type="button" onClick={confirmStage} disabled={!canConfirmActiveStage}>确认正式交付基线</button>{canExport ? <button className="ghost-button" type="button" onClick={() => void exportMarkdownPackage()}>导出工程交付包</button> : null}</details> : null}
+              {editingBrief && isProjectReady && activeStage === "brief" ? <section className="editor-card" aria-label="编辑项目说明"><div className="section-title"><h4>编辑项目说明</h4><span>LOCAL DRAFT</span></div><div className="editor-grid">{(["problem", "solution", "goal", "constraints"] as const).map((field) => <label key={field}><span>{field === "problem" ? "要解决的问题" : field === "solution" ? "解决方案假设" : field === "goal" ? "第一阶段目标" : "边界与原则"}</span><textarea value={project.brief[field]} onChange={(event) => updateBrief(field, event.target.value)} /></label>)}</div><div className="stage-action-buttons"><button className="ghost-button" type="button" onClick={() => { setEditingBrief(false); notify("项目说明修改已保存为本地草稿，请重新审计后继续。"); }}>完成编辑</button><button className="confirm-button" type="button" onClick={() => impactPending ? void reviseRequirements(true) : reAuditDraft()}>{impactPending ? "同步更新下游方案" : "重新审计修改"}</button></div></section> : null}
+              {isProjectReady && activeStage === "docs" ? <div className="delivery-package-summary"><strong>当前交付包</strong><p>阶段与工程文档 · OpenAPI / JSON Schema · 数据字典与状态转换 · 验收 CSV · 实施清单 · 评审记录 · 校验脚本</p><p>{canExport ? "当前版本交付基线已确认，可以导出。" : project.readiness?.status !== "ready" ? "方案需要更新并重新审计，暂时无法确认交付。" : professionalBlockers.length ? `方案可先下载；${professionalBlockers.length} 项技术检查由开发人员在正式交付前处理。` : "请核对附件与评审记录，然后点击确认交付包。"}</p></div> : null}
+              {isProjectReady && activeStage !== "docs" ? <div className="stage-actions"><div><span>当前阶段 {activeStageIndex + 1} / {stages.length}</span><strong>{confirmedStages.includes(activeStage) ? "本阶段已确认" : "查看方案内容"}</strong></div><div className="stage-action-buttons">{activeStage === "brief" ? <button className="ghost-button" type="button" onClick={() => setEditingBrief((current) => !current)}>{editingBrief ? "收起编辑" : "修改我的想法"}</button> : null}<button className="confirm-button" type="button" onClick={() => { setActiveStage("docs"); setDeliveryTab("review"); }}>查看并下载方案 →</button></div></div> : null}
             </section>
             <aside className="side-stack">
               <div className="side-card"><h4>项目健康度</h4><div className={`score-ring ${healthScore === null ? "is-empty" : ""}`}><strong>{healthScore ?? "—"}</strong><span>{healthScore === null ? "待审计" : "/100"}</span></div><p className="score-copy">{projectStatus === "idle" ? "生成真实项目包并完成审计后显示准入分数。" : projectStatus === "generating" ? `已完成 ${completedStageCount} / ${stages.length} 个生成阶段，当前批次仍在处理。` : projectStatus === "error" ? `已保留 ${completedStageCount} / ${stages.length} 个通过校验的生成阶段；当前没有可冒充健康度的准入分数。` : "根据开发准入审计结果计算，不等同于流程完成度。"}</p></div>
@@ -1489,13 +1731,13 @@ function renderEmptyStage() {
   return <div className="empty-stage"><span className="empty-stage-icon">01</span><h3>先输入一个真实想法</h3><p>这里会先拆解需求，再显示项目说明、目标用户、核心流程、MVP、原型、技术结论和完整工程文档。输入想法并点击生成后，系统会按阶段展示结果。</p><button className="inline-cta" type="button" onClick={() => document.getElementById("idea-input")?.focus()}>去输入想法 ↗</button></div>;
 }
 
-function ErrorStage({ message, issues, hasCheckpoint, onReset }: { message: string; issues: GenerationIssue[]; hasCheckpoint: boolean; onReset: () => void }) {
-  return <div className="empty-stage error-stage"><span className="empty-stage-icon">!</span><h3>{hasCheckpoint ? "生成暂停，检查点已保留" : "没有生成项目包"}</h3><p>{message}</p>{issues.length > 0 ? <div className="error-issues"><strong>本批次校验详情</strong><ul>{issues.slice(0, 8).map((item) => { const path = "path" in item && typeof item.path === "string" ? item.path : "id" in item && typeof item.id === "string" ? item.id : "未命名检查项"; const detail = "message" in item && typeof item.message === "string" ? item.message : "detail" in item && typeof item.detail === "string" ? item.detail : "校验未通过，但服务端没有返回详细原因。"; const remediation = "remediation" in item && typeof item.remediation === "string" ? item.remediation : ""; return <li key={`${path}-${detail}`}><code>{path}</code>：{detail}{remediation ? <small>修订建议：{remediation}</small> : null}</li>; })}</ul></div> : null}<p className="data-boundary-note">{hasCheckpoint ? "已通过结构校验的批次仍保存在当前浏览器；修正模型输出后可以从失败批次继续，不会把部分结果冒充为完整项目包。" : "为避免展示虚假数据，模型调用失败、未配置或返回内容不合格时，系统会保持空状态。"}</p><div className="error-stage-actions"><button className="inline-cta" type="button" onClick={() => document.getElementById("idea-input")?.focus()}>{hasCheckpoint ? "检查输入或继续生成 ↗" : "返回修改输入 ↗"}</button><button className="inline-cta inline-cta-secondary" type="button" onClick={onReset} title="清除当前生成结果和检查点，保留输入内容并重新开始">重新输入重新生成 ↗</button></div></div>;
+function ErrorStage({ message, issues, hasCheckpoint, onReset, onResume }: { message: string; issues: GenerationIssue[]; hasCheckpoint: boolean; onReset: () => void; onResume: () => void }) {
+  return <div className="empty-stage error-stage"><span className="empty-stage-icon">!</span><h3>{hasCheckpoint ? "生成暂停，检查点已保留" : "没有生成项目包"}</h3><p>{message}</p>{issues.length > 0 ? <div className="error-issues"><strong>本批次校验详情</strong><ul>{issues.slice(0, 8).map((item) => { const path = "path" in item && typeof item.path === "string" ? item.path : "id" in item && typeof item.id === "string" ? item.id : "未命名检查项"; const detail = "message" in item && typeof item.message === "string" ? item.message : "detail" in item && typeof item.detail === "string" ? item.detail : "校验未通过，但服务端没有返回详细原因。"; const remediation = "remediation" in item && typeof item.remediation === "string" ? item.remediation : ""; return <li key={`${path}-${detail}`}><code>{path}</code>：{detail}{remediation ? <small>修订建议：{remediation}</small> : null}</li>; })}</ul></div> : null}<p className="data-boundary-note">{hasCheckpoint ? "已通过结构校验的批次仍保存在当前浏览器；再次继续会重新生成失败批次，不会把部分结果冒充为完整项目包。" : "为避免展示虚假数据，模型调用失败、未配置或返回内容不合格时，系统会保持空状态。"}</p><div className="error-stage-actions"><button className="inline-cta" type="button" onClick={hasCheckpoint ? onResume : () => document.getElementById("idea-input")?.focus()}>{hasCheckpoint ? "检查输入或继续生成 ↗" : "返回修改输入 ↗"}</button><button className="inline-cta inline-cta-secondary" type="button" onClick={onReset} title="清除当前生成结果和检查点，保留输入内容并重新开始">重新输入重新生成 ↗</button></div></div>;
 }
 
 function renderGeneratingStage(generationStep: number) {
   const currentPhase = generationPhases[Math.min(generationStep, generationPhases.length - 1)];
-  return <div className="generating-stage"><div className="spinner" aria-hidden="true" /><h3>正在生成你的项目落地包</h3><p>{currentPhase ? `${currentPhase.label}：${currentPhase.message}` : "正在准备分析流程…"}</p><small>你可以看到每个阶段的状态，全部完成后再逐项确认。</small></div>;
+  return <div className="generating-stage"><div className="spinner" aria-hidden="true" /><h3>正在生成你的项目落地包</h3><p>{currentPhase ? `${currentPhase.label}：${currentPhase.message}` : "正在准备分析流程…"}</p><small>生成会在需求和产品范围完成后暂停，请确认方向后继续。</small></div>;
 }
 
 function listOrUnavailable(values: string[]) {
@@ -1504,23 +1746,46 @@ function listOrUnavailable(values: string[]) {
 
 function renderDecompositionStage(project: Project) {
   const decomposition = project.decomposition;
-  return <><div className="report-top"><div><div className="eyebrow">01 · DISCOVER</div><h3>需求拆解</h3><p>先把客户原话拆成事实、目标、场景、输入、输出和待确认项，再进入产品与技术设计。</p></div><span className="report-status">模型输出 · 待确认</span></div><div className="data-boundary-note">本阶段只把客户输入中的事实与模型推断分开呈现；“假设、建议、待确认”不是已经发生的业务事实。</div><div className="section-title"><h4>需求目标</h4><span>REQUIREMENT GOAL</span></div><p className="one-liner">{decomposition.goal}</p><div className="section-title"><h4>客户输入中明确提供的事实</h4><span>SOURCE FACTS</span></div><ul className="bullet-list">{decomposition.facts.map((item) => <li key={item}>{item}</li>)}</ul><div className="section-title"><h4>参与角色与证据</h4><span>ACTORS</span></div><div className="persona-grid">{decomposition.actors.map((actor) => <div className="persona-card" key={`${actor.name}-${actor.role}`}><h4>{actor.name}</h4><p>{actor.role}</p><p>{actor.needs}</p><span className="tag">依据：{actor.evidence}</span></div>)}</div><div className="section-title"><h4>使用场景拆解</h4><span>USE CASES</span></div><div className="scenario-grid">{decomposition.scenarios.map((scenario) => <div className="scenario-card" key={scenario.id}><div className="feature-head"><div><span className="feature-id">{scenario.id}</span><h4>{scenario.title}</h4></div><span className="tag">待确认</span></div><p><strong>执行角色：</strong>{scenario.actor}</p><p><strong>触发：</strong>{scenario.trigger}</p><p><strong>前置：</strong>{scenario.precondition}</p><ol className="compact-list">{scenario.steps.map((step) => <li key={step}>{step}</li>)}</ol><p><strong>成功：</strong>{scenario.success}</p><p><strong>异常与人工接管：</strong>{scenario.exceptions.join("；")}</p></div>)}</div><div className="section-title"><h4>输入、输出与边界</h4><span>INPUT · OUTPUT · SCOPE</span></div><div className="field-grid"><div className="field-box"><span>需要的输入</span><ul className="compact-list">{decomposition.inputs.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>用户可见输出</span><ul className="compact-list">{decomposition.outputs.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>待验证假设</span><ul className="compact-list">{decomposition.assumptions.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>约束条件</span><ul className="compact-list">{decomposition.constraints.map((item) => <li key={item}>{item}</li>)}</ul></div></div><div className="section-title"><h4>开放问题</h4><span>OPEN QUESTIONS</span></div><ul className="bullet-list">{decomposition.openQuestions.map((item) => <li key={item}>{item}</li>)}</ul><div className="section-title"><h4>可测试验收标准</h4><span>ACCEPTANCE CRITERIA</span></div><div className="acceptance-list">{decomposition.acceptanceCriteria.map((item) => <div className="acceptance-item" key={item.id}><span>{item.id}</span><div><strong>{item.criterion}</strong><p>验证方式：{item.verification}</p></div></div>)}</div><div className="section-title"><h4>范围外事项</h4><span>OUT OF SCOPE</span></div><ul className="bullet-list">{decomposition.outOfScope.map((item) => <li key={item}>{item}</li>)}</ul></>;
+  return <>
+    <div className="report-top"><div><div className="eyebrow">01 · DISCOVER</div><h3>需求拆解</h3><p>先把客户原话拆成事实、目标、场景、输入、输出和待确认项，再进入产品与技术设计。</p></div><span className="report-status">模型输出 · 待确认</span></div>
+    <div className="data-boundary-note">本阶段只把客户输入中的事实与模型推断分开呈现；“假设、建议、待确认”不是已经发生的业务事实。</div>
+    <div className="section-title"><h4>需求目标</h4><span>REQUIREMENT GOAL</span></div><p className="one-liner">{decomposition.goal}</p>
+    <div className="section-title"><h4>客户输入中明确提供的事实</h4><span>SOURCE FACTS</span></div><ul className="bullet-list">{decomposition.facts.map((item, index) => <li key={`fact-${index}`}>{item}</li>)}</ul>
+    <div className="section-title"><h4>参与角色与证据</h4><span>ACTORS</span></div><div className="persona-grid">{decomposition.actors.map((actor, index) => <div className="persona-card" key={`actor-${index}-${actor.name}`}><h4>{actor.name}</h4><p>{actor.role}</p><p>{actor.needs}</p><span className="tag">依据：{actor.evidence}</span></div>)}</div>
+    <div className="section-title"><h4>使用场景拆解</h4><span>USE CASES</span></div><div className="scenario-grid">{decomposition.scenarios.map((scenario, scenarioIndex) => <div className="scenario-card" key={`scenario-${scenarioIndex}-${scenario.id}`}><div className="feature-head"><div><span className="feature-id">{scenario.id}</span><h4>{scenario.title}</h4></div><span className="tag">待确认</span></div><p><strong>执行角色：</strong>{scenario.actor}</p><p><strong>触发：</strong>{scenario.trigger}</p><p><strong>前置：</strong>{scenario.precondition}</p><ol className="compact-list">{scenario.steps.map((step, index) => <li key={`scenario-${scenarioIndex}-step-${index}`}>{step}</li>)}</ol><p><strong>成功：</strong>{scenario.success}</p><p><strong>异常与人工接管：</strong>{scenario.exceptions.join("；")}</p></div>)}</div>
+    <div className="section-title"><h4>输入、输出与边界</h4><span>INPUT · OUTPUT · SCOPE</span></div><div className="field-grid"><div className="field-box"><span>需要的输入</span><ul className="compact-list">{decomposition.inputs.map((item, index) => <li key={`input-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>用户可见输出</span><ul className="compact-list">{decomposition.outputs.map((item, index) => <li key={`output-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>待验证假设</span><ul className="compact-list">{decomposition.assumptions.map((item, index) => <li key={`assumption-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>约束条件</span><ul className="compact-list">{decomposition.constraints.map((item, index) => <li key={`constraint-${index}`}>{item}</li>)}</ul></div></div>
+    <div className="section-title"><h4>开放问题</h4><span>OPEN QUESTIONS</span></div><ul className="bullet-list">{decomposition.openQuestions.map((item, index) => <li key={`question-${index}`}>{item}</li>)}</ul>
+    <div className="section-title"><h4>可测试验收标准</h4><span>ACCEPTANCE CRITERIA</span></div><div className="acceptance-list">{decomposition.acceptanceCriteria.map((item, index) => <div className="acceptance-item" key={`acceptance-${index}-${item.id}`}><span>{item.id}</span><div><strong>{item.criterion}</strong><p>验证方式：{item.verification}</p></div></div>)}</div>
+    <div className="section-title"><h4>范围外事项</h4><span>OUT OF SCOPE</span></div><ul className="bullet-list">{decomposition.outOfScope.map((item, index) => <li key={`out-of-scope-${index}`}>{item}</li>)}</ul>
+  </>;
 }
 
 function renderUsersStage(project: Project) {
   const primaryUser = project.users.find((user) => user.primary) ?? project.users[0];
-  return <><div className="report-top"><div><div className="eyebrow">03 · WHO</div><h3>目标用户与待验证场景</h3><p>以下内容来自本次模型响应，不能替代客户访谈或现有业务数据。</p></div><span className="report-status">{project.users.length} 个用户角色</span></div><div className="persona-grid">{project.users.map((user) => <div className="persona-card" key={user.name}><div className="feature-head"><div><h4>{user.name}</h4><p>{user.role}</p></div>{user.primary ? <span className="tag primary">PRIMARY</span> : null}</div><p style={{ marginTop: 12 }}>{user.description}</p><div className="tag-row">{user.tags.map((tag) => <span className="tag" key={tag}>{tag}</span>)}</div><div className="user-detail-grid"><div><strong>核心任务</strong><ul className="compact-list">{user.jobs.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>当前痛点</strong><ul className="compact-list">{user.painPoints.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>成功信号</strong><ul className="compact-list">{user.successSignals.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>依据</strong><p>{user.evidence}</p></div></div></div>)}</div><div className="section-title"><h4>主要用户任务摘要</h4><span>MODEL OUTPUT</span></div><p className="one-liner">{primaryUser?.description ?? "模型未返回可用的用户场景描述。"}</p><div className="field-grid"><div className="field-box"><span>主要用户要完成的任务</span><ul className="compact-list">{primaryUser?.jobs.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>验证信号</span><ul className="compact-list">{primaryUser?.successSignals.map((item) => <li key={item}>{item}</li>)}</ul></div></div></>;
+  return <>
+    <div className="report-top"><div><div className="eyebrow">03 · WHO</div><h3>目标用户与待验证场景</h3><p>以下内容来自本次模型响应，不能替代客户访谈或现有业务数据。</p></div><span className="report-status">{project.users.length} 个用户角色</span></div>
+    <div className="persona-grid">{project.users.map((user, userIndex) => <div className="persona-card" key={`user-${userIndex}-${user.actorId}`}><div className="feature-head"><div><h4>{user.name}</h4><p>{user.role}</p></div>{user.primary ? <span className="tag primary">PRIMARY</span> : null}</div><p style={{ marginTop: 12 }}>{user.description}</p><div className="tag-row">{user.tags.map((tag, index) => <span className="tag" key={`user-${userIndex}-tag-${index}`}>{tag}</span>)}</div><div className="user-detail-grid"><div><strong>核心任务</strong><ul className="compact-list">{user.jobs.map((item, index) => <li key={`user-${userIndex}-job-${index}`}>{item}</li>)}</ul></div><div><strong>当前痛点</strong><ul className="compact-list">{user.painPoints.map((item, index) => <li key={`user-${userIndex}-pain-${index}`}>{item}</li>)}</ul></div><div><strong>成功信号</strong><ul className="compact-list">{user.successSignals.map((item, index) => <li key={`user-${userIndex}-signal-${index}`}>{item}</li>)}</ul></div><div><strong>依据</strong><p>{user.evidence}</p></div></div></div>)}</div>
+    <div className="section-title"><h4>主要用户任务摘要</h4><span>MODEL OUTPUT</span></div><p className="one-liner">{primaryUser?.description ?? "模型未返回可用的用户场景描述。"}</p><div className="field-grid"><div className="field-box"><span>主要用户要完成的任务</span><ul className="compact-list">{primaryUser?.jobs.map((item, index) => <li key={`primary-job-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>验证信号</span><ul className="compact-list">{primaryUser?.successSignals.map((item, index) => <li key={`primary-signal-${index}`}>{item}</li>)}</ul></div></div>
+  </>;
 }
 
 function renderFlowStage(project: Project) {
-  return <><div className="report-top"><div><div className="eyebrow">03 · HOW</div><h3>核心使用流程</h3><p>以下流程由模型根据本次客户输入整理，需结合真实业务流程验证。</p></div><span className="report-status">{project.flow.length} 个模型步骤</span></div><div className="flow-rail">{project.flow.map((step, index) => <div className="flow-step" key={step.title}><div className="flow-marker"><span>{index + 1}</span></div><div className="flow-copy"><h4>{step.title}</h4><p>{step.description}</p><div className="flow-detail-grid"><div><strong>执行角色</strong><span>{step.actor}</span></div><div><strong>页面 ID</strong><span>{step.screenId}</span></div><div><strong>前置条件</strong><ul className="compact-list">{step.preconditions.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>输入</strong><ul className="compact-list">{step.inputs.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>系统动作</strong><ul className="compact-list">{step.systemActions.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>输出</strong><ul className="compact-list">{step.outputs.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="flow-exception"><strong>异常 / 恢复</strong><ul className="compact-list">{step.exceptions.map((item) => <li key={item}>{item}</li>)}</ul></div></div></div></div>)}</div><div className="section-title"><h4>系统规则</h4><span>DESIGN GUARDRAILS</span></div><ul className="bullet-list"><li>在关键决策点停下来让客户确认，不把不确定性自动变成代码。</li><li>模型输出只能作为待确认建议，不能替代用户访谈、日志或业务资料。</li><li>复杂任务拆成可观察的阶段，允许修改后从中间节点恢复。</li></ul></>;
+  return <>
+    <div className="report-top"><div><div className="eyebrow">03 · HOW</div><h3>核心使用流程</h3><p>以下流程由模型根据本次客户输入整理，需结合真实业务流程验证。</p></div><span className="report-status">{project.flow.length} 个模型步骤</span></div>
+    <div className="flow-rail">{project.flow.map((step, stepIndex) => <div className="flow-step" key={`flow-${stepIndex}-${step.title}`}><div className="flow-marker"><span>{stepIndex + 1}</span></div><div className="flow-copy"><h4>{step.title}</h4><p>{step.description}</p><div className="flow-detail-grid"><div><strong>执行角色</strong><span>{step.actor}</span></div><div><strong>页面 ID</strong><span>{step.screenId}</span></div><div><strong>前置条件</strong><ul className="compact-list">{step.preconditions.map((item, index) => <li key={`flow-${stepIndex}-precondition-${index}`}>{item}</li>)}</ul></div><div><strong>输入</strong><ul className="compact-list">{step.inputs.map((item, index) => <li key={`flow-${stepIndex}-input-${index}`}>{item}</li>)}</ul></div><div><strong>系统动作</strong><ul className="compact-list">{step.systemActions.map((item, index) => <li key={`flow-${stepIndex}-action-${index}`}>{item}</li>)}</ul></div><div><strong>输出</strong><ul className="compact-list">{step.outputs.map((item, index) => <li key={`flow-${stepIndex}-output-${index}`}>{item}</li>)}</ul></div><div className="flow-exception"><strong>异常 / 恢复</strong><ul className="compact-list">{step.exceptions.map((item, index) => <li key={`flow-${stepIndex}-exception-${index}`}>{item}</li>)}</ul></div></div></div></div>)}</div>
+    <div className="section-title"><h4>系统规则</h4><span>DESIGN GUARDRAILS</span></div><ul className="bullet-list"><li>在关键决策点停下来让客户确认，不把不确定性自动变成代码。</li><li>模型输出只能作为待确认建议，不能替代用户访谈、日志或业务资料。</li><li>复杂任务拆成可观察的阶段，允许修改后从中间节点恢复。</li></ul>
+  </>;
 }
 
 function renderMvpStage(project: Project) {
   const p0Count = project.features.filter((feature) => feature.priority === "P0").length;
   const p1Count = project.features.filter((feature) => feature.priority === "P1").length;
   const p2Count = project.features.filter((feature) => feature.priority === "P2").length;
-  return <><div className="report-top"><div><div className="eyebrow">04 · SCOPE</div><h3>MVP 功能清单</h3><p>功能来自模型响应，优先级是建议值，必须由客户确认。</p></div><span className="report-status">{project.features.length} 项 · P0 {p0Count} · P1 {p1Count} · P2 {p2Count}</span></div><div className="feature-grid">{project.features.map((feature) => <div className="feature-card" key={feature.id}><div className="feature-head"><div><span className="feature-id">{feature.id}</span><h4>{feature.title}</h4></div><span className={`priority ${feature.priority === "P0" ? "p0" : feature.priority === "P1" ? "p1" : "p2"}`}>{feature.priority}</span></div><p>{feature.description}</p><p><strong>用户故事：</strong>{feature.userStory}</p><div className="feature-detail-grid"><div><strong>前置条件</strong><ul className="compact-list">{feature.preconditions.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>用户价值</strong><p>{feature.value}</p></div><div><strong>业务规则</strong><ul className="compact-list">{feature.businessRules.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>边界情况</strong><ul className="compact-list">{feature.edgeCases.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>功能验收</strong><ul className="compact-list">{feature.acceptanceCriteria.map((item) => <li key={item}>{item}</li>)}</ul></div><div><strong>依赖</strong><ul className="compact-list">{feature.dependencies.map((item) => <li key={item}>{item}</li>)}</ul></div></div></div>)}</div><div className="section-title"><h4>范围外事项</h4><span>NOT CONFIRMED</span></div><p className="doc-note">客户尚未明确提供范围外清单，系统不把默认安全边界展示为客户已经做出的决定。</p></>;
+  return <>
+    <div className="report-top"><div><div className="eyebrow">04 · SCOPE</div><h3>MVP 功能清单</h3><p>功能来自模型响应，优先级是建议值，必须由客户确认。</p></div><span className="report-status">{project.features.length} 项 · P0 {p0Count} · P1 {p1Count} · P2 {p2Count}</span></div>
+    <div className="feature-grid">{project.features.map((feature, featureIndex) => <div className="feature-card" key={`feature-${featureIndex}-${feature.id}`}><div className="feature-head"><div><span className="feature-id">{feature.id}</span><h4>{feature.title}</h4></div><span className={`priority ${feature.priority === "P0" ? "p0" : feature.priority === "P1" ? "p1" : "p2"}`}>{feature.priority}</span></div><p>{feature.description}</p><p><strong>用户故事：</strong>{feature.userStory}</p><div className="feature-detail-grid"><div><strong>前置条件</strong><ul className="compact-list">{feature.preconditions.map((item, index) => <li key={`feature-${featureIndex}-precondition-${index}`}>{item}</li>)}</ul></div><div><strong>用户价值</strong><p>{feature.value}</p></div><div><strong>业务规则</strong><ul className="compact-list">{feature.businessRules.map((item, index) => <li key={`feature-${featureIndex}-rule-${index}`}>{item}</li>)}</ul></div><div><strong>边界情况</strong><ul className="compact-list">{feature.edgeCases.map((item, index) => <li key={`feature-${featureIndex}-edge-${index}`}>{item}</li>)}</ul></div><div><strong>功能验收</strong><ul className="compact-list">{feature.acceptanceCriteria.map((item, index) => <li key={`feature-${featureIndex}-acceptance-${index}`}>{item}</li>)}</ul></div><div><strong>依赖</strong><ul className="compact-list">{feature.dependencies.map((item, index) => <li key={`feature-${featureIndex}-dependency-${index}`}>{item}</li>)}</ul></div></div></div>)}</div>
+    <div className="section-title"><h4>范围外事项</h4><span>NOT CONFIRMED</span></div><p className="doc-note">客户尚未明确提供范围外清单，系统不把默认安全边界展示为客户已经做出的决定。</p>
+  </>;
 }
 
 function renderPrototypeStage(project: Project, selectedPrototype: Project["prototype"][number], activePrototype: string, setActivePrototype: (id: string) => void, confirmedStages: StageId[]) {
@@ -1534,58 +1799,77 @@ function renderPrototypeStage(project: Project, selectedPrototype: Project["prot
 }
 
 function renderTechStage(project: Project) {
-  return <><div className="report-top"><div><div className="eyebrow">06 · FEASIBILITY</div><h3>技术可行性结论</h3><p>这是模型基于客户输入的技术建议，不是已经验证的系统事实。</p></div><span className="report-status">模型评估分数 {project.tech.score}%</span></div><div className="feasibility-banner"><div><strong>{project.tech.conclusion}</strong><p>{project.tech.summary}</p></div><span className="feasibility-score">{project.tech.score}%</span></div><div className="section-title"><h4>推荐系统分层</h4><span>MODEL OUTPUT</span></div><div className="arch-grid">{project.tech.architecture.map((item) => <div className={`arch-card ${item.primary ? "is-primary" : ""}`} key={item.title}><strong>{item.title}</strong><span>{item.description}</span></div>)}</div><div className="section-title"><h4>技术决策摘要</h4><span>TO VERIFY</span></div><div className="tech-decision"><div className="decision-box"><h4>推荐技术栈</h4><p>{listOrUnavailable(project.tech.stack)}</p></div><div className="decision-box"><h4>主要风险</h4><ul className="compact-list">{project.tech.risks.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="decision-box"><h4>技术假设</h4><ul className="compact-list">{project.tech.assumptions.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="decision-box"><h4>验证计划</h4><ol className="numbered-list">{project.tech.verificationPlan.map((item) => <li key={item}>{item}</li>)}</ol></div><div className="decision-box"><h4>运行注意事项</h4><ul className="compact-list">{project.tech.operationalNotes.map((item) => <li key={item}>{item}</li>)}</ul></div></div></>;
+  return <>
+    <div className="report-top"><div><div className="eyebrow">06 · FEASIBILITY</div><h3>技术可行性结论</h3><p>这是模型基于客户输入的技术建议，不是已经验证的系统事实。</p></div><span className="report-status">模型评估分数 {project.tech.score}%</span></div>
+    <div className="feasibility-banner"><div><strong>{project.tech.conclusion}</strong><p>{project.tech.summary}</p></div><span className="feasibility-score">{project.tech.score}%</span></div><div className="section-title"><h4>推荐系统分层</h4><span>MODEL OUTPUT</span></div><div className="arch-grid">{project.tech.architecture.map((item, index) => <div className={`arch-card ${item.primary ? "is-primary" : ""}`} key={`architecture-${index}-${item.title}`}><strong>{item.title}</strong><span>{item.description}</span></div>)}</div>
+    <div className="section-title"><h4>技术决策摘要</h4><span>TO VERIFY</span></div><div className="tech-decision"><div className="decision-box"><h4>推荐技术栈</h4><p>{listOrUnavailable(project.tech.stack)}</p></div><div className="decision-box"><h4>主要风险</h4><ul className="compact-list">{project.tech.risks.map((item, index) => <li key={`risk-${index}`}>{item}</li>)}</ul></div><div className="decision-box"><h4>技术假设</h4><ul className="compact-list">{project.tech.assumptions.map((item, index) => <li key={`tech-assumption-${index}`}>{item}</li>)}</ul></div><div className="decision-box"><h4>验证计划</h4><ol className="numbered-list">{project.tech.verificationPlan.map((item, index) => <li key={`verification-${index}`}>{item}</li>)}</ol></div><div className="decision-box"><h4>运行注意事项</h4><ul className="compact-list">{project.tech.operationalNotes.map((item, index) => <li key={`operational-note-${index}`}>{item}</li>)}</ul></div></div>
+  </>;
 }
 
 function renderReadinessAudit(project: Project) {
   const readiness = project.readiness;
-  if (!readiness) return <div className="readiness-card readiness-missing"><div><span className="eyebrow">DEVELOPMENT GATE</span><h4>尚未完成开发准入审查</h4><p>当前项目内容不能被标记为可开发，需重新生成并完成逻辑校验。</p></div></div>;
+  if (!readiness) return <div className="readiness-card readiness-missing"><div><span className="eyebrow">方案检查状态</span><h4>文档已保存，整体审计尚未完成</h4><p>可以继续最后一步审计；文档已生成完整时，也可以先下载待审计草稿交给开发人员。无需从头生成，当前内容仍不能视为已验证的开发基线。</p></div></div>;
   const statusLabel = readiness.status === "ready" ? (readiness.issues.length > 0 ? "结构通过 · 待确认" : "自动检查通过") : readiness.status === "blocked" ? "存在阻断项" : "需要修订";
   return <div className={`readiness-card readiness-${readiness.status}`}><div className="readiness-card-head"><div><span className="eyebrow">DEVELOPMENT GATE</span><h4>开发准入审查</h4><p>{readiness.summary}</p></div><div className="readiness-score"><strong>{readiness.score}</strong><span>/{readiness.threshold}</span><b>{statusLabel}</b></div></div><div className="readiness-stage-grid">{readiness.stages.map((stage) => <div className={`readiness-stage readiness-stage-${stage.status}`} key={stage.id}><div><strong>{stage.label}</strong><span>{stage.score} 分</span></div><small>{stage.checks.filter((check) => check.status === "fail").length > 0 ? "需修订" : stage.checks.filter((check) => check.status === "warning").length > 0 ? "有警告" : "通过"}</small></div>)}</div>{readiness.issues.length > 0 ? <div className="readiness-issues"><h5>{readiness.status === "ready" ? "待确认项" : "待处理问题"}</h5>{readiness.issues.map((issue) => <article key={issue.id}><strong>{issue.id} · {issue.label}</strong><p>{issue.detail}</p><small>修订建议：{issue.remediation}</small></article>)}</div> : <p className="readiness-clear">未发现结构断链、重复 ID、状态死链或测试追踪阻断项。</p>}</div>;
 }
 
+function EngineeringDocsBrowser({ project }: { project: Project }) {
+  const [query, setQuery] = useState("");
+  const engineering = project.engineering;
+  const entries = [
+    ...engineering.documents.map((item, index) => ({ id: item.id, title: item.title, target: `document-${index}`, kind: "文档" })),
+    ...engineering.apiContracts.map((item, index) => ({ id: item.id, title: `${item.method} ${item.path} · ${item.purpose}`, target: `api-${index}`, kind: "接口" })),
+    ...engineering.dataEntities.map((item, index) => ({ id: item.name, title: item.purpose, target: `entity-${index}`, kind: "数据实体" })),
+    ...engineering.testing.cases.map((item, index) => ({ id: item.id, title: item.title, target: `test-${index}`, kind: "验收用例" })),
+    ...engineering.tasks.map((item, index) => ({ id: item.id, title: item.title, target: `task-${index}`, kind: "实施任务" })),
+  ];
+  const matches = entries.filter((item) => `${item.id} ${item.title} ${item.kind}`.toLowerCase().includes(query.trim().toLowerCase()));
+  return <><div className="document-search"><label htmlFor="document-search">定位工程内容</label><input id="document-search" type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索 ID、标题、接口路径或实体名称" />{query.trim() ? <div className="document-search-results"><p role="status">找到 {matches.length} 项内容</p>{matches.map((item) => <a key={item.target} href={`#engineering-${item.target}`}><span>{item.kind} · {item.id}</span>{item.title}</a>)}</div> : null}</div>{renderEngineeringDocsStage(project)}</>;
+}
+
 function renderEngineeringDocsStage(project: Project) {
   const engineering = project.engineering;
-  const markdownFileCount = 11 + project.features.length + engineering.documents.length + engineering.architectureDecisions.length + engineering.apiContracts.length + engineering.dataEntities.length + engineering.stateModels.length + engineering.testing.cases.length + engineering.tasks.length;
+  const markdownFileCount = 28 + project.features.length + engineering.documents.length + engineering.architectureDecisions.length + engineering.apiContracts.length + engineering.dataEntities.length + engineering.stateModels.length + engineering.testing.cases.length + engineering.tasks.length;
   return <>
-    <div className="report-top"><div><div className="eyebrow">08 · DELIVERY</div><h3>标准软件工程文档包</h3><p>以下是开发前工程基线，文档必须经过产品、研发、测试和运维评审后才能进入实现。</p></div><span className="report-status">{engineering.documents.length} 份正式文档 · {markdownFileCount} 个 Markdown 文件</span></div>
+    <div className="report-top"><div><div className="eyebrow">08 · DELIVERY</div><h3>标准软件工程文档包</h3><p>以下是开发前工程基线，文档必须经过产品、研发、测试和运维评审后才能进入实现。</p></div><span className="report-status">{engineering.documents.length} 份正式文档 · {markdownFileCount} 个交付文件</span></div>
+    <nav className="engineering-directory" aria-label="工程文档目录">{["文档注册表", "代码仓库与架构决策记录（ADR）", "前后端模块设计", "API 接口契约", "数据模型与生命周期", "状态模型与非功能需求", "AI 方案与安全控制", "测试计划与 AI 评估", "部署、运维与故障响应", "实施任务与依赖", "需求追踪矩阵"].map((label, index) => <a key={label} href={`#engineering-section-${index}`}>{label}</a>)}</nav>
     {renderReadinessAudit(project)}
     <div className="data-boundary-note">内容来自客户本次输入和模型设计建议；版本、责任角色、技术选型、接口字段、容量指标和上线门槛均不是已发生事实，必须在评审会上确认并形成版本记录。</div>
-    <div className="section-title"><h4>文档注册表</h4><span>DOCUMENT REGISTER</span></div>
-    <div className="formal-doc-list">{engineering.documents.map((doc) => <article className={`formal-doc ${doc.status === "draft" ? "is-highlight" : ""}`} key={doc.id}>
+    <div id="engineering-section-0" className="section-title engineering-section"><h4>文档注册表</h4><span>DOCUMENT REGISTER</span></div>
+    <div className="formal-doc-list">{engineering.documents.map((doc, docIndex) => <article id={`engineering-document-${docIndex}`} className={`formal-doc ${doc.status === "draft" ? "is-highlight" : ""}`} key={`document-${docIndex}-${doc.id}`}>
       <div className="formal-doc-head"><div><span className="feature-id">{doc.id}</span><h4>{doc.title}</h4></div><div className="formal-doc-meta"><span>{doc.type}</span><span>v{doc.version}</span><span>{doc.status === "draft" ? "草案" : "待确认"}</span></div></div>
       <div className="formal-doc-definition"><p><b>适用读者：</b>{doc.audience}</p><p><b>文档目的：</b>{doc.purpose}</p><p><b>输入：</b>{doc.inputs.join("；")}</p><p><b>输出：</b>{doc.outputs.join("；")}</p></div>
-      <div className="formal-doc-sections">{doc.sections.map((section) => <div className="formal-doc-section" key={section.heading}><h5>{section.heading}</h5><p>{section.content}</p><ul className="compact-list">{section.checklist.map((item) => <li key={item}>{item}</li>)}</ul></div>)}</div>
+      <div className="formal-doc-sections">{doc.sections.map((section, sectionIndex) => <div className="formal-doc-section" key={`section-${sectionIndex}-${section.heading}`}><h5>{section.heading}</h5><p>{section.content}</p><ul className="compact-list">{section.checklist.map((item, index) => <li key={`checklist-${sectionIndex}-${index}`}>{item}</li>)}</ul></div>)}</div>
       <div className="formal-doc-acceptance"><b>完成条件：</b>{doc.acceptance.join("；")}</div>
     </article>)}</div>
 
-    <div className="section-title"><h4>代码仓库与架构决策记录（ADR）</h4><span>REPOSITORY · ADR</span></div>
-    <div className="engineering-columns"><div className="engineering-panel"><h4>建议目录与职责</h4><ul className="code-list">{engineering.directory.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="adr-list">{engineering.architectureDecisions.map((item) => <article className="adr-card" key={item.id}><div className="formal-doc-head"><div><span className="feature-id">{item.id}</span><h4>{item.title}</h4></div><span className="tag">{item.status === "accepted" ? "已接受" : item.status === "proposed" ? "提案" : "待确认"}</span></div><p><b>背景：</b>{item.context}</p><p><b>决策：</b>{item.decision}</p><p><b>备选方案：</b>{item.alternatives.join("；")}</p><p><b>影响：</b>{item.consequences.join("；")}</p></article>)}</div></div>
+    <div id="engineering-section-1" className="section-title engineering-section"><h4>代码仓库与架构决策记录（ADR）</h4><span>REPOSITORY · ADR</span></div>
+    <div className="engineering-columns"><div className="engineering-panel"><h4>建议目录与职责</h4><ul className="code-list">{engineering.directory.map((item, index) => <li key={`directory-${index}`}>{item}</li>)}</ul></div><div className="adr-list">{engineering.architectureDecisions.map((item, index) => <article className="adr-card" key={`adr-${index}-${item.id}`}><div className="formal-doc-head"><div><span className="feature-id">{item.id}</span><h4>{item.title}</h4></div><span className="tag">{item.status === "accepted" ? "已接受" : item.status === "proposed" ? "提案" : "待确认"}</span></div><p><b>背景：</b>{item.context}</p><p><b>决策：</b>{item.decision}</p><p><b>备选方案：</b>{item.alternatives.join("；")}</p><p><b>影响：</b>{item.consequences.join("；")}</p></article>)}</div></div>
 
-    <div className="section-title"><h4>前后端模块设计</h4><span>MODULE CONTRACTS</span></div>
-    <div className="engineering-columns"><div><h4 className="subsection-label">前端模块</h4><div className="module-list">{engineering.frontend.map((item) => <article className="module-card" key={item.id}><div className="formal-doc-head"><div><span className="feature-id">{item.id}</span><h4>{item.name}</h4></div></div><p><b>职责：</b>{item.responsibility}</p><p><b>接口：</b>{item.interfaces.join("；")}</p><p><b>依赖：</b>{item.dependencies.join("；")}</p><p><b>数据流：</b>{item.dataFlow.join("；")}</p><p><b>失败处理：</b>{item.failureHandling}</p><p><b>测试策略：</b>{item.testStrategy}</p></article>)}</div></div><div><h4 className="subsection-label">后端模块</h4><div className="module-list">{engineering.backend.map((item) => <article className="module-card" key={item.id}><div className="formal-doc-head"><div><span className="feature-id">{item.id}</span><h4>{item.name}</h4></div></div><p><b>职责：</b>{item.responsibility}</p><p><b>接口：</b>{item.interfaces.join("；")}</p><p><b>依赖：</b>{item.dependencies.join("；")}</p><p><b>数据流：</b>{item.dataFlow.join("；")}</p><p><b>失败处理：</b>{item.failureHandling}</p><p><b>测试策略：</b>{item.testStrategy}</p></article>)}</div></div></div>
+    <div id="engineering-section-2" className="section-title engineering-section"><h4>前后端模块设计</h4><span>MODULE CONTRACTS</span></div>
+    <div className="engineering-columns"><div><h4 className="subsection-label">前端模块</h4><div className="module-list">{engineering.frontend.map((item, index) => <article className="module-card" key={`frontend-module-${index}-${item.id}`}><div className="formal-doc-head"><div><span className="feature-id">{item.id}</span><h4>{item.name}</h4></div></div><p><b>职责：</b>{item.responsibility}</p><p><b>接口：</b>{item.interfaces.join("；")}</p><p><b>依赖：</b>{item.dependencies.join("；")}</p><p><b>数据流：</b>{item.dataFlow.join("；")}</p><p><b>失败处理：</b>{item.failureHandling}</p><p><b>测试策略：</b>{item.testStrategy}</p></article>)}</div></div><div><h4 className="subsection-label">后端模块</h4><div className="module-list">{engineering.backend.map((item, index) => <article className="module-card" key={`backend-module-${index}-${item.id}`}><div className="formal-doc-head"><div><span className="feature-id">{item.id}</span><h4>{item.name}</h4></div></div><p><b>职责：</b>{item.responsibility}</p><p><b>接口：</b>{item.interfaces.join("；")}</p><p><b>依赖：</b>{item.dependencies.join("；")}</p><p><b>数据流：</b>{item.dataFlow.join("；")}</p><p><b>失败处理：</b>{item.failureHandling}</p><p><b>测试策略：</b>{item.testStrategy}</p></article>)}</div></div></div>
 
-    <div className="section-title"><h4>API 接口契约</h4><span>{engineering.apiContracts.length} CONTRACTS</span></div>
-    <div className="api-contract-list">{engineering.apiContracts.map((api) => <article className="api-contract" key={api.id}><div className="api-contract-head"><span className="api-method">{api.method}</span><code>{api.path}</code><strong>{api.id} · {api.purpose}</strong></div><p className="api-auth"><b>认证/权限：</b>{api.auth}</p><div className="api-schema-columns"><div><h5>请求：{api.request.contentType}</h5><div className="schema-field-list">{api.request.fields.map((field) => <div className="schema-field" key={field.name}><code>{field.name}</code><span>{field.type} · {field.required ? "必填" : "可选"}</span><p>{field.description}（建议示例：{field.example}）</p></div>)}</div></div><div><h5>响应：{api.response.successStatus} · {api.response.contentType}</h5><div className="schema-field-list">{api.response.fields.map((field) => <div className="schema-field" key={field.name}><code>{field.name}</code><span>{field.type} · {field.required ? "必返" : "可选"}</span><p>{field.description}（建议示例：{field.example}）</p></div>)}</div></div></div><div className="api-error-list"><p><b>错误响应：</b>{api.errors.map((error) => `${error.code}：${error.when} → ${error.response}`).join("；")}</p><p><b>幂等：</b>{api.idempotency} <b>超时：</b>{api.timeout}</p><p><b>重试：</b>{api.retryPolicy} <b>限流：</b>{api.rateLimit}</p><p><b>请求示例：</b><code>{api.requestExample}</code></p><p><b>响应示例：</b><code>{api.responseExample}</code></p><p><b>副作用：</b>{api.sideEffects}</p></div></article>)}</div>
+    <div id="engineering-section-3" className="section-title engineering-section"><h4>API 接口契约</h4><span>{engineering.apiContracts.length} CONTRACTS</span></div>
+    <div className="api-contract-list">{engineering.apiContracts.map((api, apiIndex) => <article id={`engineering-api-${apiIndex}`} className="api-contract" key={`api-${apiIndex}-${api.id}`}><div className="api-contract-head"><span className="api-method">{api.method}</span><code>{api.path}</code><strong>{api.id} · {api.purpose}</strong></div><p className="api-auth"><b>认证/权限：</b>{api.auth}</p><div className="api-schema-columns"><div><h5>请求：{api.request.contentType}</h5><div className="schema-field-list">{api.request.fields.map((field, index) => <div className="schema-field" key={`api-${apiIndex}-request-${index}-${field.name}`}><code>{field.name}</code><span>{field.type} · {field.required ? "必填" : "可选"}</span><p>{field.description}（建议示例：{field.example}）</p></div>)}</div></div><div><h5>响应：{api.response.successStatus} · {api.response.contentType}</h5><div className="schema-field-list">{api.response.fields.map((field, index) => <div className="schema-field" key={`api-${apiIndex}-response-${index}-${field.name}`}><code>{field.name}</code><span>{field.type} · {field.required ? "必返" : "可选"}</span><p>{field.description}（建议示例：{field.example}）</p></div>)}</div></div></div><div className="api-error-list"><p><b>错误响应：</b>{api.errors.map((error) => `${error.code}：${error.when} → ${error.response}`).join("；")}</p><p><b>幂等：</b>{api.idempotency} <b>超时：</b>{api.timeout}</p><p><b>重试：</b>{api.retryPolicy} <b>限流：</b>{api.rateLimit}</p><p><b>请求示例：</b><code>{api.requestExample}</code></p><p><b>响应示例：</b><code>{api.responseExample}</code></p><p><b>副作用：</b>{api.sideEffects}</p></div></article>)}</div>
 
-    <div className="section-title"><h4>数据模型与生命周期</h4><span>{engineering.dataEntities.length} ENTITIES</span></div>
-    <div className="entity-list">{engineering.dataEntities.map((entity) => <article className="entity-card" key={entity.name}><div className="formal-doc-head"><div><h4>{entity.name}</h4><p>{entity.purpose}</p></div><span className="tag">主键：{entity.primaryKey}</span></div><div className="entity-fields">{entity.fields.map((field) => <div className="schema-field" key={field.name}><code>{field.name}</code><span>{field.type} · {field.required ? "必填" : "可选"}</span><p>{field.description}；来源：{field.source}</p></div>)}</div><p><b>索引：</b>{entity.indexes.join("；")}</p><p><b>关系：</b>{entity.relationships.join("；")}</p><p><b>约束：</b>{entity.constraints.join("；")}</p><p><b>生命周期：</b>{entity.lifecycle.join("；")}</p><p><b>留存/删除：</b>{entity.retention}</p></article>)}</div>
+    <div id="engineering-section-4" className="section-title engineering-section"><h4>数据模型与生命周期</h4><span>{engineering.dataEntities.length} ENTITIES</span></div>
+    <div className="entity-list">{engineering.dataEntities.map((entity, entityIndex) => <article id={`engineering-entity-${entityIndex}`} className="entity-card" key={`entity-${entityIndex}-${entity.name}`}><div className="formal-doc-head"><div><h4>{entity.name}</h4><p>{entity.purpose}</p></div><span className="tag">主键：{entity.primaryKey}</span></div><div className="entity-fields">{entity.fields.map((field, index) => <div className="schema-field" key={`entity-${entityIndex}-field-${index}-${field.name}`}><code>{field.name}</code><span>{field.type} · {field.required ? "必填" : "可选"}</span><p>{field.description}；来源：{field.source}</p></div>)}</div><p><b>索引：</b>{entity.indexes.join("；")}</p><p><b>关系：</b>{entity.relationships.join("；")}</p><p><b>约束：</b>{entity.constraints.join("；")}</p><p><b>生命周期：</b>{entity.lifecycle.join("；")}</p><p><b>留存/删除：</b>{entity.retention}</p></article>)}</div>
 
-    <div className="section-title"><h4>状态模型与非功能需求</h4><span>STATE · NFR</span></div>
-    <div className="engineering-columns"><div><h4 className="subsection-label">状态机</h4>{engineering.stateModels.map((model) => <article className="state-card" key={model.id}><div className="formal-doc-head"><h4>{model.name}</h4><span className="feature-id">{model.id}</span></div><p><b>初始状态：</b>{model.initialState} <b>终止状态：</b>{model.terminalStates.join("、")}</p><p><b>状态：</b>{model.states.join(" → ")}</p>{model.transitions.map((transition) => <p className="transition-row" key={`${transition.from}-${transition.event}-${transition.to}`}><code>{transition.from}</code> —{transition.event}→ <code>{transition.to}</code>；条件：{transition.guard}；副作用：{transition.sideEffect}</p>)}</article>)}</div><div><h4 className="subsection-label">非功能需求（NFR）</h4><div className="nfr-list">{engineering.nonFunctionalRequirements.map((item) => <article className="nfr-card" key={item.id}><span className="feature-id">{item.id} · {item.category}</span><p><b>要求：</b>{item.requirement}</p><p><b>目标：</b>{item.target}</p><p><b>验证：</b>{item.verification}</p></article>)}</div></div></div>
+    <div id="engineering-section-5" className="section-title engineering-section"><h4>状态模型与非功能需求</h4><span>STATE · NFR</span></div>
+    <div className="engineering-columns"><div><h4 className="subsection-label">状态机</h4>{engineering.stateModels.map((model, modelIndex) => <article className="state-card" key={`state-model-${modelIndex}-${model.id}`}><div className="formal-doc-head"><h4>{model.name}</h4><span className="feature-id">{model.id}</span></div><p><b>初始状态：</b>{model.initialState} <b>终止状态：</b>{model.terminalStates.join("、")}</p><p><b>状态：</b>{model.states.join(" → ")}</p>{model.transitions.map((transition, index) => <p className="transition-row" key={`transition-${modelIndex}-${index}-${transition.from}-${transition.event}-${transition.to}`}><code>{transition.from}</code> —{transition.event}→ <code>{transition.to}</code>；条件：{transition.guard}；副作用：{transition.sideEffect}</p>)}</article>)}</div><div><h4 className="subsection-label">非功能需求（NFR）</h4><div className="nfr-list">{engineering.nonFunctionalRequirements.map((item, index) => <article className="nfr-card" key={`nfr-${index}-${item.id}`}><span className="feature-id">{item.id} · {item.category}</span><p><b>要求：</b>{item.requirement}</p><p><b>目标：</b>{item.target}</p><p><b>验证：</b>{item.verification}</p></article>)}</div></div></div>
 
-    <div className="section-title"><h4>AI 方案与安全控制</h4><span>AI · SECURITY</span></div>
-    <div className="engineering-columns"><div className="engineering-panel"><h4>AI 方案</h4><ol className="numbered-list">{engineering.aiPlan.map((item) => <li key={item}>{item}</li>)}</ol></div><div><h4 className="subsection-label">安全控制</h4><div className="security-list">{engineering.security.map((item) => <article className="security-card" key={item.id}><span className="feature-id">{item.id} · {item.area}</span><p>{item.control}</p><small>验证：{item.verification}</small></article>)}</div></div></div>
+    <div id="engineering-section-6" className="section-title engineering-section"><h4>AI 方案与安全控制</h4><span>AI · SECURITY</span></div>
+    <div className="engineering-columns"><div className="engineering-panel"><h4>AI 方案</h4><ol className="numbered-list">{engineering.aiPlan.map((item, index) => <li key={`ai-plan-${index}`}>{item}</li>)}</ol></div><div><h4 className="subsection-label">安全控制</h4><div className="security-list">{engineering.security.map((item, index) => <article className="security-card" key={`security-${index}-${item.id}`}><span className="feature-id">{item.id} · {item.area}</span><p>{item.control}</p><small>验证：{item.verification}</small></article>)}</div></div></div>
 
-    <div className="section-title"><h4>测试计划与 AI 评估</h4><span>TEST PLAN · QUALITY GATE</span></div>
-    <div className="field-grid"><div className="field-box"><span>测试策略</span><p>{engineering.testing.strategy}</p></div><div className="field-box"><span>测试层级</span><ul className="compact-list">{engineering.testing.levels.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>进入条件</span><ul className="compact-list">{engineering.testing.entryCriteria.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>退出条件</span><ul className="compact-list">{engineering.testing.exitCriteria.map((item) => <li key={item}>{item}</li>)}</ul></div></div><div className="test-case-list">{engineering.testing.cases.map((testCase) => <article className="test-case" key={testCase.id}><div className="formal-doc-head"><div><span className="feature-id">{testCase.id}</span><h4>{testCase.title}</h4></div><span className={`priority ${testCase.priority.toLowerCase()}`}>{testCase.type} · {testCase.priority}</span></div><p><b>前置：</b>{testCase.preconditions.join("；")}</p><p><b>步骤：</b>{testCase.steps.join(" → ")}</p><p><b>测试数据：</b>{testCase.testData.join("；")}</p><p><b>预期：</b>{testCase.expected}</p><p><b>预期证据：</b>{testCase.expectedEvidence}</p><p><b>清理：</b>{testCase.cleanup}</p><p><b>自动化：</b>{testCase.automation}</p></article>)}</div><div className="field-box evaluation-box"><span>AI 评估与回归规则</span><ul className="compact-list">{engineering.testing.evaluation.map((item) => <li key={item}>{item}</li>)}</ul></div>
+    <div id="engineering-section-7" className="section-title engineering-section"><h4>测试计划与 AI 评估</h4><span>TEST PLAN · QUALITY GATE</span></div>
+    <div className="field-grid"><div className="field-box"><span>测试策略</span><p>{engineering.testing.strategy}</p></div><div className="field-box"><span>测试层级</span><ul className="compact-list">{engineering.testing.levels.map((item, index) => <li key={`test-level-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>进入条件</span><ul className="compact-list">{engineering.testing.entryCriteria.map((item, index) => <li key={`test-entry-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>退出条件</span><ul className="compact-list">{engineering.testing.exitCriteria.map((item, index) => <li key={`test-exit-${index}`}>{item}</li>)}</ul></div></div><div className="test-case-list">{engineering.testing.cases.map((testCase, index) => <article id={`engineering-test-${index}`} className="test-case" key={`test-case-${index}-${testCase.id}`}><div className="formal-doc-head"><div><span className="feature-id">{testCase.id}</span><h4>{testCase.title}</h4></div><span className={`priority ${testCase.priority.toLowerCase()}`}>{testCase.type} · {testCase.priority}</span></div><p><b>前置：</b>{testCase.preconditions.join("；")}</p><p><b>步骤：</b>{testCase.steps.join(" → ")}</p><p><b>测试数据：</b>{testCase.testData.join("；")}</p><p><b>预期：</b>{testCase.expected}</p><p><b>预期证据：</b>{testCase.expectedEvidence}</p><p><b>清理：</b>{testCase.cleanup}</p><p><b>自动化：</b>{testCase.automation}</p></article>)}</div><div className="field-box evaluation-box"><span>AI 评估与回归规则</span><ul className="compact-list">{engineering.testing.evaluation.map((item, index) => <li key={`evaluation-${index}`}>{item}</li>)}</ul></div>
 
-    <div className="section-title"><h4>部署、运维与故障响应</h4><span>RELEASE · OPERATIONS</span></div>
-    <div className="environment-list">{engineering.deployment.environments.map((environment) => <article className="environment-card" key={environment.name}><div className="formal-doc-head"><h4>{environment.name}</h4><span className="tag">{environment.purpose}</span></div><p><b>配置：</b>{environment.config.join("；")}</p><p><b>依赖：</b>{environment.dependencies.join("；")}</p><p><b>数据策略：</b>{environment.dataPolicy}</p></article>)}</div><div className="operations-grid"><div className="field-box"><span>配置与发布流水线</span><ul className="compact-list">{[...engineering.deployment.configuration, ...engineering.deployment.pipeline].map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>可观测性</span><ul className="compact-list">{engineering.deployment.observability.map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>回滚与数据恢复</span><ul className="compact-list">{[...engineering.deployment.rollback, ...engineering.deployment.backupAndRecovery].map((item) => <li key={item}>{item}</li>)}</ul></div><div className="field-box"><span>事故响应</span><ul className="compact-list">{engineering.deployment.incidentResponse.map((item) => <li key={item}>{item}</li>)}</ul></div></div>
+    <div id="engineering-section-8" className="section-title engineering-section"><h4>部署、运维与故障响应</h4><span>RELEASE · OPERATIONS</span></div>
+    <div className="environment-list">{engineering.deployment.environments.map((environment, index) => <article className="environment-card" key={`environment-${index}-${environment.name}`}><div className="formal-doc-head"><h4>{environment.name}</h4><span className="tag">{environment.purpose}</span></div><p><b>配置：</b>{environment.config.join("；")}</p><p><b>依赖：</b>{environment.dependencies.join("；")}</p><p><b>数据策略：</b>{environment.dataPolicy}</p></article>)}</div><div className="operations-grid"><div className="field-box"><span>配置与发布流水线</span><ul className="compact-list">{[...engineering.deployment.configuration, ...engineering.deployment.pipeline].map((item, index) => <li key={`pipeline-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>可观测性</span><ul className="compact-list">{engineering.deployment.observability.map((item, index) => <li key={`observability-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>回滚与数据恢复</span><ul className="compact-list">{[...engineering.deployment.rollback, ...engineering.deployment.backupAndRecovery].map((item, index) => <li key={`recovery-${index}`}>{item}</li>)}</ul></div><div className="field-box"><span>事故响应</span><ul className="compact-list">{engineering.deployment.incidentResponse.map((item, index) => <li key={`incident-${index}`}>{item}</li>)}</ul></div></div>
 
-    <div className="section-title"><h4>实施任务与依赖</h4><span>{engineering.tasks.length} TASKS</span></div><div className="task-list">{engineering.tasks.map((task) => <article className="task-item" key={task.id}><div><div className="formal-doc-head"><div><span className="feature-id">{task.id}</span><h4>{task.title}</h4></div><span className={`priority ${task.priority.toLowerCase()}`}>{task.type} · {task.priority}</span></div><p><b>负责角色：</b>{task.assigneeRole} <b>工作量：</b>{task.estimate}</p><p>{task.description}</p></div><div><p><strong>交付物：</strong>{task.deliverable}</p><p><strong>依赖：</strong>{listOrUnavailable(task.dependsOn)}</p><p><strong>验收：</strong></p><ul className="compact-list">{task.acceptance.map((item) => <li key={item}>{item}</li>)}</ul><p><strong>完成定义：</strong></p><ul className="compact-list">{task.definitionOfDone.map((item) => <li key={item}>{item}</li>)}</ul></div></article>)}</div>
+    <div id="engineering-section-9" className="section-title engineering-section"><h4>实施任务与依赖</h4><span>{engineering.tasks.length} TASKS</span></div><div className="task-list">{engineering.tasks.map((task, taskIndex) => <article id={`engineering-task-${taskIndex}`} className="task-item" key={`task-${taskIndex}-${task.id}`}><div><div className="formal-doc-head"><div><span className="feature-id">{task.id}</span><h4>{task.title}</h4></div><span className={`priority ${task.priority.toLowerCase()}`}>{task.type} · {task.priority}</span></div><p><b>负责角色：</b>{task.assigneeRole} <b>工作量：</b>{task.estimate}</p><p>{task.description}</p></div><div><p><strong>交付物：</strong>{task.deliverable}</p><p><strong>依赖：</strong>{listOrUnavailable(task.dependsOn)}</p><p><strong>验收：</strong></p><ul className="compact-list">{task.acceptance.map((item, index) => <li key={`task-${taskIndex}-acceptance-${index}`}>{item}</li>)}</ul><p><strong>完成定义：</strong></p><ul className="compact-list">{task.definitionOfDone.map((item, index) => <li key={`task-${taskIndex}-done-${index}`}>{item}</li>)}</ul></div></article>)}</div>
 
-    <div className="section-title"><h4>需求追踪矩阵</h4><span>{engineering.traceability.length} LINKS</span></div><div className="traceability-list">{engineering.traceability.map((trace, index) => <article className="traceability-item" key={`${trace.requirementId}-${trace.featureId}-${index}`}><span>{trace.requirementId}</span><span>{trace.featureId}</span><span>{trace.screenId}</span><span>{trace.apiId}</span><span>{trace.entityName}</span><span>{trace.taskId}</span><span>{trace.status === "covered" ? "已覆盖" : "待确认"}</span><p>测试：{trace.testIds.join("、")}。{trace.note}</p></article>)}</div>
+    <div id="engineering-section-10" className="section-title engineering-section"><h4>需求追踪矩阵</h4><span>{engineering.traceability.length} LINKS</span></div><div className="traceability-list">{engineering.traceability.map((trace, index) => <article className="traceability-item" key={`${trace.requirementId}-${trace.featureId}-${index}`}><span>{trace.requirementId}</span><span>{trace.featureId}</span><span>{trace.screenId}</span><span>{trace.apiId}</span><span>{trace.entityName}</span><span>{trace.taskId}</span><span>{trace.status === "covered" ? "已覆盖" : "待确认"}</span><p>测试：{trace.testIds.join("、")}。{trace.note}</p></article>)}</div>
   </>;
 }
 
@@ -1600,7 +1884,7 @@ function renderStage(stage: StageId, project: Project, selectedPrototype: Projec
   if (stage === "mvp") return renderMvpStage(project);
   if (stage === "prototype") return renderPrototypeStage(project, selectedPrototype, activePrototype, setActivePrototype, confirmedStages);
   if (stage === "tech") return renderTechStage(project);
-  if (stage === "docs") return renderEngineeringDocsStage(project);
+  if (stage === "docs") return <EngineeringDocsBrowser project={project} />;
   return renderBriefStage(project);
 
 }

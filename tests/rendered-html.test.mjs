@@ -150,15 +150,18 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /data\.failureKind === "connection_error"/);
   assert.match(component, /function resetForNewGeneration/);
   assert.match(component, /function handleIdeaChange/);
+  assert.match(component, /setGenerationStep\(0\);\s*setCompletedStageCount\(0\);/);
   assert.match(component, /disabled=\{projectStatus === "generating"\}/);
   assert.match(component, /window\.setTimeout\(\(\) => URL\.revokeObjectURL\(url\), 1_000\)/);
   assert.match(component, /const checkpointCleared = clearGenerationCheckpoint\(\)/);
   assert.match(component, /重新输入重新生成/);
-  assert.match(component, /清除上一次生成结果和检查点/);
+  assert.match(component, /旧版本已保留在项目历史中/);
   assert.match(component, /error-stage-actions/);
+  assert.match(component, /hasCheckpoint \? onResume/);
+  assert.match(component, /onResume=\{\(\) => void generateProject\(\)\}/);
   assert.match(component, /savedDraftStorageKey/);
   assert.match(component, /generationIdRef/);
-  assert.match(component, /firstUnconfirmedStageIndex/);
+  assert.match(component, /activeStage === "docs"/);
   assert.match(component, /重新审计修改/);
   assert.match(component, /server-recovery-card/);
   assert.match(component, /toastTimer/);
@@ -192,9 +195,12 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(component, /仅保留在当前页面内/);
   assert.match(component, /generation-persistence-warning/);
   assert.match(component, /生成检查点仍保留，请检查浏览器存储权限/);
+  assert.match(component, /output-\$\{index\}/);
+  assert.doesNotMatch(component, /key=\{(?:item|step|tag)\}/, "重复模型文本不得作为 React 列表 key");
   assert.match(component, /setPersistenceWarning\(""\);\s+let checkpoint/);
   assert.match(component, /function clearGenerationCheckpoint\(\)[\s\S]*return !hasStorage \|\| cleared/);
-  assert.match(component, /saved\.nextBatch > 0 && saved\.nextBatch < pipelineBatches\.length/);
+  assert.match(component, /saved\.nextBatch > 0 && saved\.nextBatch <= 24/);
+  assert.match(component, /projectIdeaMatches/);
   assert.match(component, /const restored = saved && draft/);
   assert.match(component, /本机完整项目已保存，但旧草稿或生成检查点未能完全清除/);
   assert.match(component, /旧项目副本未能完全清除/);
@@ -206,7 +212,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.doesNotMatch(preflightGuardSource, /setCompletedStageCount\(0\)/, "自动预检失败不得清空已恢复进度");
   assert.doesNotMatch(preflightGuardSource, /setProject\(emptyProject/, "自动预检失败不得覆盖已恢复项目状态");
   assert.match(component, /不会使用演示数据生成报告/);
-  assert.match(component, /导出 Markdown 包/);
+  assert.match(component, /导出工程交付包/);
   assert.match(component, /createMarkdownDocuments/);
   assert.match(component, /开发准入审查/);
   assert.match(component, /canExport/);
@@ -238,7 +244,7 @@ test("keeps AI access server-side and documents local configuration", async () =
   assert.match(readiness, /hasTaskCycle/);
   assert.match(readiness, /DOCS-IMPLEMENTATION-DETAIL/);
   assert.match(readiness, /DOCS-UNIQUE-CONTENT/);
-  assert.match(generationStore, /active_started_at < datetime\('now', '-5 minutes'\)/);
+  assert.match(generationStore, /active_started_at < datetime\('now', '-8 minutes'\)/);
   assert.match(generationStore, /expireStaleRunningJobs/);
   assert.match(generationStore, /updated_at < datetime\('now', '-\$\{staleRunningJobMinutes\} minutes'\)/);
   assert.doesNotMatch(generationStore, /staleBefore/);
@@ -388,8 +394,13 @@ test("D1 migrations enforce one running job per owner and release leases safely"
   const insert = db.prepare("INSERT INTO generation_jobs (generation_id, owner_id, idea, model, next_batch, checkpoint_json, status) VALUES (?, ?, ?, ?, 0, '{}', 'running')");
   insert.run("job-a", "owner-1", "idea", "model");
   assert.throws(() => insert.run("job-b", "owner-1", "idea", "model"), /UNIQUE|constraint/i);
+  db.prepare("UPDATE generation_jobs SET status = 'paused' WHERE generation_id = 'job-a'").run();
+  insert.run("job-b", "owner-1", "idea", "model");
+  assert.equal(db.prepare("SELECT status FROM generation_jobs WHERE generation_id = 'job-a'").get().status, "paused");
+  db.prepare("DELETE FROM generation_jobs WHERE generation_id = 'job-b'").run();
+  db.prepare("UPDATE generation_jobs SET status = 'running' WHERE generation_id = 'job-a'").run();
 
-  const claim = db.prepare("UPDATE generation_jobs SET active_batch = 0, active_token = 'token-a', active_started_at = CURRENT_TIMESTAMP WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))").run();
+  const claim = db.prepare("UPDATE generation_jobs SET active_batch = 0, active_token = 'token-a', active_started_at = CURRENT_TIMESTAMP WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-8 minutes'))").run();
   assert.equal(claim.changes, 1);
   const release = db.prepare("UPDATE generation_jobs SET status = 'failed', error_text = 'temporary failure', active_batch = NULL, active_token = NULL, active_started_at = NULL WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND active_batch = 0 AND active_token = 'token-a'").run();
   assert.equal(release.changes, 1);
@@ -399,7 +410,7 @@ test("D1 migrations enforce one running job per owner and release leases safely"
     active_token: null,
     error_text: "temporary failure",
   });
-  const retry = db.prepare("UPDATE generation_jobs SET active_batch = 0, active_token = 'token-b', active_started_at = CURRENT_TIMESTAMP, status = 'running' WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))").run();
+  const retry = db.prepare("UPDATE generation_jobs SET active_batch = 0, active_token = 'token-b', active_started_at = CURRENT_TIMESTAMP, status = 'running' WHERE generation_id = 'job-a' AND owner_id = 'owner-1' AND next_batch = 0 AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-8 minutes'))").run();
   assert.equal(retry.changes, 1);
 
   db.prepare("INSERT INTO generation_jobs (generation_id, owner_id, idea, model, next_batch, checkpoint_json, status, updated_at) VALUES (?, ?, ?, ?, 0, '{}', 'running', datetime('now', '-11 minutes'))").run("job-stale", "owner-2", "idea", "model");

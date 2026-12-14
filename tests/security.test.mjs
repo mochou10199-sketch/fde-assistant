@@ -170,3 +170,87 @@ test("does not classify HTTPS loopback or control-character identity headers as 
   });
   assert.equal(getRequestIdentity(malformedIdentity), null);
 });
+
+test("trusted local proxy preserves the client-facing host for runtime boundaries", async () => {
+  const previous = process.env.FDE_TRUSTED_PROXY;
+  process.env.FDE_TRUSTED_PROXY = "true";
+  try {
+    const { isLocalRequest, getRequestOwnerId } = await loadRequestSecurityModule();
+    const forwardedPublicRequest = new Request("http://127.0.0.1/api/generate", {
+      headers: { "x-fde-original-host": "public.example" },
+    });
+    assert.equal(isLocalRequest(forwardedPublicRequest), false);
+    assert.equal(getRequestOwnerId(forwardedPublicRequest), "");
+
+    const forwardedLocalRequest = new Request("http://127.0.0.1/api/generate", {
+      headers: { "x-fde-original-host": "localhost:3000", "x-fde-local-client": "true" },
+    });
+    assert.equal(isLocalRequest(forwardedLocalRequest), true);
+    assert.equal(getRequestOwnerId(forwardedLocalRequest), "local");
+
+    const forgedLocalHost = new Request("http://127.0.0.1/api/generate", {
+      headers: { "x-fde-original-host": "localhost:3000", "x-fde-local-client": "false" },
+    });
+    assert.equal(isLocalRequest(forgedLocalHost), false);
+    assert.equal(getRequestOwnerId(forgedLocalHost), "");
+  } finally {
+    if (previous === undefined) delete process.env.FDE_TRUSTED_PROXY;
+    else process.env.FDE_TRUSTED_PROXY = previous;
+  }
+});
+
+test("trusted local proxy accepts its client-facing browser origin", async () => {
+  const previous = process.env.FDE_TRUSTED_PROXY;
+  process.env.FDE_TRUSTED_PROXY = "true";
+  try {
+    const { crossOriginFailure } = await loadRequestSecurityModule();
+    const headers = {
+      "content-type": "application/json",
+      origin: "http://127.0.0.1:61863",
+      "x-fde-original-host": "127.0.0.1:61863",
+      "x-fde-local-client": "true",
+    };
+    const forwardedLocalRequest = new Request("http://127.0.0.1:61525/api/ask", { method: "POST", headers });
+    assert.equal(crossOriginFailure(forwardedLocalRequest), null);
+
+    const crossOriginRequest = new Request("http://127.0.0.1:61525/api/ask", {
+      method: "POST",
+      headers: { ...headers, origin: "https://attacker.example" },
+    });
+    assert.equal(crossOriginFailure(crossOriginRequest)?.status, 403);
+  } finally {
+    if (previous === undefined) delete process.env.FDE_TRUSTED_PROXY;
+    else process.env.FDE_TRUSTED_PROXY = previous;
+  }
+});
+
+test("public runtimes do not trust a caller-supplied proxy marker", async () => {
+  const previous = process.env.FDE_TRUSTED_PROXY;
+  delete process.env.FDE_TRUSTED_PROXY;
+  try {
+    const { isLocalRequest, getRequestOwnerId } = await loadRequestSecurityModule();
+    const spoofedRequest = new Request("https://public.example/api/generate", {
+      headers: { "x-fde-original-host": "localhost" },
+    });
+    assert.equal(isLocalRequest(spoofedRequest), false);
+    assert.equal(getRequestOwnerId(spoofedRequest), "");
+  } finally {
+    if (previous === undefined) delete process.env.FDE_TRUSTED_PROXY;
+    else process.env.FDE_TRUSTED_PROXY = previous;
+  }
+});
+
+test("local fallback rate limits cannot be sharded with spoofed forwarded IP headers", async () => {
+  const { rateLimitFailure } = await loadRequestSecurityModule();
+  let lastResponse = null;
+  for (let index = 0; index < 31; index += 1) {
+    lastResponse = await rateLimitFailure(
+      new Request("http://localhost/api/ask", {
+        headers: { "cf-connecting-ip": `spoofed-${index}` },
+      }),
+      "spoofed-forwarded-ip",
+      30,
+    );
+  }
+  assert.equal(lastResponse?.status, 429);
+});

@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
+import { moduleUrl } from "./helpers/load-typescript.mjs";
 
 async function loadProjectValidation() {
   const source = await readFile(new URL("../app/lib/project-validation.ts", import.meta.url), "utf8");
-  const standalone = source.replace(
+  const standalone = source.replace('import { isDeliveryReview } from "./delivery-review";', `import { isDeliveryReview } from "${await moduleUrl(new URL("../app/lib/delivery-review.ts", import.meta.url))}";`).replace(
     'import { auditProject } from "./readiness";\n',
     'const auditProject = () => ({ score: 0, status: "blocked" });\n',
   );

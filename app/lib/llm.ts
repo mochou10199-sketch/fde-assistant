@@ -10,6 +10,8 @@ export type LlmConfigInput = {
   apiKey?: unknown;
 };
 
+export type LlmCallMetric = { durationMs: number; success: boolean; inputTokens?: number; outputTokens?: number };
+
 export type ResolvedLlmConfig = {
   model: string;
   provider: string;
@@ -20,6 +22,8 @@ export type ResolvedLlmConfig = {
   canCallWithoutKey: boolean;
   credentialSource: "browser" | "server" | "none";
   signal?: AbortSignal;
+  deadlineAt?: number;
+  onCall?: (metric: LlmCallMetric) => void;
 };
 
 export type LlmCallResult = {
@@ -302,7 +306,13 @@ export async function callLanguageModel(config: ResolvedLlmConfig, prompt: strin
 
   const request = buildRequest(config, prompt, options.testOnly === true, options.maxTokens);
   const controller = new AbortController();
-  const timeoutMs = options.timeoutMs ?? (options.testOnly ? 8_000 : 90_000);
+  const startedAt = Date.now();
+  let success = false;
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  const remainingBudget = config.deadlineAt ? config.deadlineAt - startedAt : Infinity;
+  if (remainingBudget <= 0) throw new Error("当前批次总时间预算已耗尽，请从检查点继续。");
+  const timeoutMs = Math.min(options.timeoutMs ?? (options.testOnly ? 8_000 : 90_000), remainingBudget);
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const requestSignal = options.signal ?? config.signal;
   const abortRequest = () => controller.abort(requestSignal?.reason);
@@ -342,9 +352,16 @@ export async function callLanguageModel(config: ResolvedLlmConfig, prompt: strin
     }
     const text = extractText(payload);
     if (!text) throw new Error("模型接口没有返回文本内容。");
+    const usage = payload && typeof payload === "object" && "usage" in payload ? payload.usage as Record<string, unknown> : null;
+    const input = usage?.input_tokens ?? usage?.prompt_tokens;
+    const output = usage?.output_tokens ?? usage?.completion_tokens;
+    if (typeof input === "number" && Number.isFinite(input) && input >= 0) inputTokens = input;
+    if (typeof output === "number" && Number.isFinite(output) && output >= 0) outputTokens = output;
+    success = true;
     return { text, model: config.model, provider: config.provider };
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
+      if (requestSignal?.aborted) throw new Error("生成请求已取消或当前批次总时间预算已耗尽；已通过的检查点仍可恢复。");
       throw new Error(`模型接口请求超时（${Math.round(timeoutMs / 1000)} 秒）。请检查网络、接口地址、模型名称或代理设置。`);
     }
     if (error instanceof TypeError) {
@@ -353,6 +370,7 @@ export async function callLanguageModel(config: ResolvedLlmConfig, prompt: strin
     throw error;
   } finally {
     clearTimeout(timeout);
+    config.onCall?.({ durationMs: Date.now() - startedAt, success, inputTokens, outputTokens });
     requestSignal?.removeEventListener("abort", abortRequest);
   }
 }

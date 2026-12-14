@@ -2,22 +2,35 @@
   "name": "fde-assistant",
   "version": "0.1.0",
   "private": true,
+  "description": "把自然语言软件想法整理成可验证、可设计、可开发项目落地包的 FDE 工作台。",
+  "author": "FDE助手",
+  "main": "electron/main.cjs",
   "engines": {
     "node": ">=22.13.0"
   },
   "scripts": {
-    "dev": "WRANGLER_LOG_PATH=.wrangler/wrangler.log node scripts/with-local-ca.mjs vinext dev",
-    "build": "WRANGLER_LOG_PATH=.wrangler/wrangler.log node scripts/with-local-ca.mjs vinext build",
-    "start": "WRANGLER_LOG_PATH=.wrangler/wrangler.log node scripts/with-local-ca.mjs node scripts/start-secure.mjs",
-    "test": "npm run build && node --test tests/rendered-html.test.mjs tests/generation-quality.test.mjs tests/model-connection.test.mjs tests/document-blueprints.test.mjs tests/engineering-contract.test.mjs tests/project-validation.test.mjs tests/security.test.mjs tests/example-route.test.mjs tests/chatgpt-auth.test.mjs tests/secure-server.test.mjs",
-    "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
+    "dev": "node scripts/with-local-ca.mjs vinext dev",
+    "build": "node scripts/with-local-ca.mjs vinext build",
+    "start": "node scripts/with-local-ca.mjs node scripts/start-secure.mjs",
+    "desktop:dev": "npm run build && electron .",
+    "desktop:pack": "npm run build && electron-builder --dir",
+    "desktop:build": "npm run build && electron-builder",
+    "desktop:build:mac": "npm run build && electron-builder --mac",
+    "desktop:build:win": "npm run build && electron-builder --win",
+    "test": "npm run build && node --test tests/delivery-professional.test.mjs tests/generation-workflow.test.mjs tests/rendered-html.test.mjs tests/generation-quality.test.mjs tests/model-connection.test.mjs tests/document-blueprints.test.mjs tests/engineering-contract.test.mjs tests/project-validation.test.mjs tests/cross-reference-validation.test.mjs tests/security.test.mjs tests/example-route.test.mjs tests/chatgpt-auth.test.mjs tests/secure-server.test.mjs",
+    "lint": "eslint . --ignore-pattern dist --ignore-pattern .next --ignore-pattern release",
     "typecheck": "tsc --noEmit",
     "db:generate": "drizzle-kit generate"
   },
   "dependencies": {
+    "@vitejs/plugin-react": "6.0.2",
+    "@vitejs/plugin-rsc": "0.5.34",
     "drizzle-orm": "0.45.2",
     "react": "19.2.8",
-    "react-dom": "19.2.8"
+    "react-dom": "19.2.8",
+    "react-server-dom-webpack": "19.2.8",
+    "vinext": "1.0.0-beta.8",
+    "vite": "8.2.2"
   },
   "devDependencies": {
     "@cloudflare/vite-plugin": "1.54.2",
@@ -29,20 +42,17 @@
     "@types/node": "22.19.19",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
-    "@vitejs/plugin-react": "6.0.2",
-    "@vitejs/plugin-rsc": "0.5.34",
     "drizzle-kit": "0.31.10",
+    "electron": "^39.8.10",
+    "electron-builder": "^26.15.3",
     "eslint": "9.39.4",
     "eslint-plugin-jsx-a11y": "6.10.2",
     "eslint-plugin-react": "7.37.5",
     "eslint-plugin-react-hooks": "7.1.1",
     "globals": "16.4.0",
-    "react-server-dom-webpack": "19.2.8",
     "tailwindcss": "4.2.1",
     "typescript": "5.9.3",
     "typescript-eslint": "8.59.3",
-    "vinext": "1.0.0-beta.8",
-    "vite": "8.2.2",
     "wrangler": "4.127.1"
   },
   "overrides": {
@@ -50,5 +60,69 @@
       "esbuild": "0.25.12"
     }
   },
-  "type": "module"
+  "type": "module",
+  "build": {
+    "appId": "com.fdeassistant.desktop",
+    "productName": "FDE助手",
+    "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
+    "asar": false,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "dist/**/*",
+      "scripts/start-secure.mjs",
+      "scripts/with-local-ca.mjs",
+      "node_modules/**/*",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "assets/app-icon.png",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ]
+    },
+    "win": {
+      "icon": "assets/app-icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "${productName}-${version}-win-${arch}-installer.exe",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-win-${arch}-portable.exe"
+    }
+  }
 }

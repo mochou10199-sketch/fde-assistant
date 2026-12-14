@@ -8,6 +8,7 @@ function productPayload() {
   const scenario = (id, title) => ({
     id,
     title,
+    actorId: "ACT-001",
     actor: "客户产品负责人",
     trigger: "客户提交一段需要进一步拆解的软件想法并请求形成开发基线",
     precondition: "客户已经提供业务目标、主要参与角色和希望解决的实际问题",
@@ -22,19 +23,22 @@ function productPayload() {
     value: `让客户能够在第 ${index} 个设计环节获得可验证的结果，并减少开发前的沟通遗漏和返工成本。`,
     priority: index === 1 ? "P0" : "P1",
     userStory: `作为客户产品负责人，我希望使用${title}查看可执行的设计细节，以便在开发开始前确认范围、风险和验收证据。`,
+    requirementIds: [`AC-${String(((index - 1) % 5) + 1).padStart(3, "0")}`],
+    scenarioIds: [`SCN-${String(((index - 1) % 3) + 1).padStart(3, "0")}`],
     preconditions: ["原始想法已经保存并完成基础格式校验"],
     acceptanceCriteria: ["页面展示对象的完整字段和来源", "失败时展示具体原因并不生成虚假内容", "用户可以据此确认或返回修改输入"],
     businessRules: ["所有结论必须区分客户事实、模型建议和待确认问题", "没有通过结构校验的对象不得进入正式工程文档"],
     edgeCases: ["输入为空或只有无法解释的短句时必须停在需求澄清", "模型超时、返回 Markdown 或缺少字段时必须保留失败状态"],
     dependencies: ["需求拆解结果和版本状态契约", "项目版本和模型调用状态数据"],
   });
-  const screen = (id, label, title) => ({
+  const screen = (id, label, title, featureIds) => ({
     id,
     label,
     title,
     description: `这是${title}，用于展示当前阶段的输入、处理进度、可观察输出、错误原因和下一步确认动作。`,
     cta: "确认并继续",
     route: `/projects/:projectId/${id}`,
+    featureIds,
     layout: ["顶部项目状态和阶段导航", "主体内容、证据和下一步操作区域"],
     components: ["阶段进度组件", "结构化内容卡片", "错误和待确认事项面板"],
     states: ["初始空状态", "模型请求加载状态", "结构校验通过状态", "错误和人工接管状态"],
@@ -56,8 +60,8 @@ function productPayload() {
       facts: ["客户需要从想法进入软件开发前设计", "结果需要覆盖产品、原型、技术和工程文档"],
       goal: "形成可评审、可验证、可分工的软件开发前工程基线",
       actors: [
-        { name: "客户产品负责人", role: "提供目标和确认边界", needs: "需要快速审查从想法到实施计划的完整链路", evidence: "来自本次客户输入和待确认的业务资料" },
-        { name: "研发团队", role: "根据工程文档实现系统", needs: "需要接口、数据、状态、测试和任务的可执行约束", evidence: "来自软件开发前的交付要求" },
+        { id: "ACT-001", name: "客户产品负责人", role: "提供目标和确认边界", needs: "需要快速审查从想法到实施计划的完整链路", evidence: "来自本次客户输入和待确认的业务资料" },
+        { id: "ACT-002", name: "研发团队", role: "根据工程文档实现系统", needs: "需要接口、数据、状态、测试和任务的可执行约束", evidence: "来自软件开发前的交付要求" },
       ],
       scenarios: [scenario("SCN-001", "正常生成开发基线"), scenario("SCN-002", "模型返回内容需要修订"), scenario("SCN-003", "模型不可用时人工接管")],
       inputs: ["客户原始想法和当前项目版本", "用户明确提供的模型连接配置和确认信息"],
@@ -75,13 +79,15 @@ function productPayload() {
       outOfScope: ["本阶段不自动写入客户生产代码或部署生产环境", "本阶段不推断未提供的客户经营数据和外部事实"],
     },
     users: [
-      { name: "客户产品负责人", role: "Primary user", description: "负责提出软件想法、确认业务目标、审查生成内容并决定是否进入研发排期。", tags: ["需求", "确认"], jobs: ["提交并持续补充完整的软件想法", "确认项目范围、风险和验收证据"], painPoints: ["不知道开发前需要准备哪些工程文档", "不同岗位之间的信息容易丢失或重复"], successSignals: ["可以定位每个结论的来源和状态", "研发拿到文档后能直接拆分任务"], evidence: "主要用户来自本次客户对从想法到落地结果的明确要求。", primary: true },
-      { name: "研发团队", role: "Secondary user", description: "接收已确认的工程基线，评审接口、数据、状态、测试和任务依赖后进行实现。", tags: ["研发", "测试"], jobs: ["评审工程约束、接口和实现边界", "执行测试、部署和交付任务"], painPoints: ["需求描述过于简单导致反复澄清", "接口和验收证据没有统一来源"], successSignals: ["每项核心任务都有完成定义", "关键流程可以用测试证据验收"], evidence: "协作用户由客户要求的完整软件工程文档范围推导，具体团队成员待确认。" },
+      { actorId: "ACT-001", name: "客户产品负责人", role: "Primary user", description: "负责提出软件想法、确认业务目标、审查生成内容并决定是否进入研发排期。", tags: ["需求", "确认"], jobs: ["提交并持续补充完整的软件想法", "确认项目范围、风险和验收证据"], painPoints: ["不知道开发前需要准备哪些工程文档", "不同岗位之间的信息容易丢失或重复"], successSignals: ["可以定位每个结论的来源和状态", "研发拿到文档后能直接拆分任务"], evidence: "主要用户来自本次客户对从想法到落地结果的明确要求。", primary: true },
+      { actorId: "ACT-002", name: "研发团队", role: "Secondary user", description: "接收已确认的工程基线，评审接口、数据、状态、测试和任务依赖后进行实现。", tags: ["研发", "测试"], jobs: ["评审工程约束、接口和实现边界", "执行测试、部署和交付任务"], painPoints: ["需求描述过于简单导致反复澄清", "接口和验收证据没有统一来源"], successSignals: ["每项核心任务都有完成定义", "关键流程可以用测试证据验收"], evidence: "协作用户由客户要求的完整软件工程文档范围推导，具体团队成员待确认。" },
     ],
     flow: [1, 2, 3, 4, 5].map((index) => ({
       title: ["提交想法", "需求拆解", "工程设计", "质量审计", "确认与交付"][index - 1],
       description: "系统在该步骤记录真实输入和模型响应，执行对应结构校验，保存版本、证据和失败原因，并决定是否允许进入下一阶段。",
-      actor: index === 1 ? "客户产品负责人" : "系统与评审人员",
+      actorId: index === 1 ? "ACT-001" : "ACT-002",
+      actor: index === 1 ? "客户产品负责人" : "研发团队",
+      scenarioId: `SCN-${String(((index - 1) % 3) + 1).padStart(3, "0")}`,
       preconditions: ["项目版本存在且当前阶段允许执行"],
       inputs: ["客户原始想法和上一阶段结构化结果"],
       systemActions: ["调用服务端模型适配器并记录 request_id", "解析 JSON、检查字段、数量、引用和跨对象一致性"],
@@ -90,7 +96,7 @@ function productPayload() {
       screenId: ["overview", "input", "engineering"][Math.min(index - 1, 2)],
     })),
     features: ["需求拆解", "产品定义", "工程文档", "质量门禁", "Markdown 交付"].map((title, index) => feature(`FEAT-${String(index + 1).padStart(3, "0")}`, title, index + 1)),
-    prototype: [screen("overview", "项目总览", "项目总览"), screen("input", "需求输入", "需求输入与模型配置"), screen("engineering", "工程交付", "工程文档和追踪矩阵")],
+    prototype: [screen("overview", "项目总览", "项目总览", ["FEAT-001", "FEAT-003", "FEAT-004"]), screen("input", "需求输入", "需求输入与模型配置", ["FEAT-001", "FEAT-002"]), screen("engineering", "工程交付", "工程文档和追踪矩阵", ["FEAT-002", "FEAT-003", "FEAT-005"])],
     tech: {
       conclusion: "在真实模型接口可用、客户确认身份与数据边界、并接受分阶段生成延迟的前提下，本项目技术上有条件可行；生产上线前仍需验证租户隔离、成本和模型稳定性。",
       score: 86,
@@ -154,7 +160,7 @@ function engineeringSystemPayload() {
     dataFlow: ["接收上游结构化对象并校验版本", "输出下游可追踪对象和错误证据"],
     testStrategy: "使用接口测试验证输入、状态和输出",
   });
-  const apiField = (name) => ({ name, type: "structured-string-type", required: true, description: `${name}字段`, example: "example-value-for-test" });
+  const apiField = (name, type = "structured-string-type") => ({ name, type, required: true, description: `${name}字段`, example: type === "number" ? "202" : "example-value-for-test" });
   const api = (id, path) => ({
     id,
     method: "POST",
@@ -162,7 +168,7 @@ function engineeringSystemPayload() {
     purpose: `${id}查询项目生成状态`,
     auth: "按租户权限校验",
     request: { contentType: "application/json", fields: [apiField("projectId"), apiField("requestId"), apiField("payloadData")] },
-    response: { successStatus: "202 Accepted", contentType: "application/json", fields: [apiField("statusCode"), apiField("resultData"), apiField("readinessData")] },
+    response: { successStatus: "202 Accepted", contentType: "application/json", fields: [apiField("statusCode", "number"), apiField("resultData"), apiField("readinessData")] },
     errors: [
       { code: "ERR_INVALID_REQUEST", when: "当请求字段缺失、类型错误或格式不符合契约时触发", response: "返回字段错误详情" },
       { code: "ERR_MODEL_TIMEOUT", when: "当模型请求超时或下游服务暂时不可用时触发", response: "返回可重试状态" },
@@ -234,7 +240,7 @@ function engineeringQualityPayload() {
         levels: ["单元测试", "接口与契约测试", "集成测试", "端到端验收测试"],
         entryCriteria: ["需求和 API 契约已经评审", "测试环境和隔离数据已经准备", "模型替身和故障场景已经注册", "阻断风险已有处理方案"],
         exitCriteria: ["P0/P1 缺陷为零", "关键路径通过端到端测试", "AI 评估达到项目方确认门槛", "证据、报告和追踪矩阵已经归档"],
-        cases: Array.from({ length: 8 }, (_, index) => testCase(index + 1)),
+        cases: Array.from({ length: 10 }, (_, index) => testCase(index + 1)),
         evaluation: ["Golden Set 结构完整率", "事实边界和引用正确率", "异常路径覆盖率", "人工抽检失败样本", "发布前回归门槛"],
       },
     },
@@ -264,6 +270,8 @@ function engineeringOperationsPayload() {
     ["AC-001", "FEAT-001", "input", "API-003", "Document", "TEST-006", "TASK-006"],
     ["AC-002", "FEAT-002", "engineering", "API-001", "Project", "TEST-007", "TASK-007"],
     ["AC-003", "FEAT-003", "overview", "API-002", "ProjectVersion", "TEST-008", "TASK-008"],
+    ["AC-004", "FEAT-004", "overview", "API-003", "Project", "TEST-009", "TASK-009"],
+    ["AC-005", "FEAT-005", "engineering", "API-002", "ProjectVersion", "TEST-010", "TASK-010"],
   ];
   return {
     engineering: {
@@ -452,7 +460,7 @@ test("staged pipeline reports exact paths, repairs only the failed batch, and pr
     prompts.push(prompt);
     let content;
     if (prompt.includes("只根据需求骨架生成角色和用户画像")) {
-      content = JSON.stringify({ actors: product.decomposition.actors, users: product.users });
+      content = JSON.stringify({ actors: product.decomposition.actors, users: product.users.map((user, index) => ({ ...user, name: index === 0 ? "研发团队" : "客户产品负责人" })) });
     } else if (prompt.includes("局部修复请求")) {
       content = JSON.stringify(validFoundation);
     } else {
@@ -514,7 +522,83 @@ test("staged pipeline reports exact paths, repairs only the failed batch, and pr
     assert.equal(peoplePayload.checkpoint.title, product.title);
     assert.equal(peoplePayload.checkpoint.users.length, 2);
     assert.equal(peoplePayload.checkpoint.decomposition.actors.length, 2);
+    assert.equal(peoplePayload.checkpoint.users[0].name, "客户产品负责人");
+    assert.equal(peoplePayload.checkpoint.users[1].name, "研发团队");
     assert.equal(prompts.length, 3);
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("staged prototype batch repairs dangling screen and feature references before saving", async () => {
+  const product = productPayload();
+  const brokenPrototype = product.prototype.map((screen, index) => ({
+    ...screen,
+    id: ["detail_report", "finance_reports", "summary"][index],
+    featureIds: index === 0 ? ["FEAT-001"] : ["FEAT-003"],
+    ...(index === 1 ? { accessibility: ["支持键盘", "颜色提示"] } : {}),
+    ...(index === 2 ? { dataBindings: ["绑定数据", "错误提示"] } : {}),
+  }));
+  const repairedPrototype = product.prototype.map((screen, index) => index === 2
+    ? {
+      ...screen,
+      layout: ["主", "辅"],
+      components: ["按钮", "表格"],
+      states: ["空", "加载", "成功"],
+      interactions: ["点击操作", "切换页面", "失败重试"],
+      dataBindings: ["绑定数据", "错误提示"],
+      accessibility: ["键盘", "颜色"],
+    }
+    : screen);
+  const prompts = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    const prompt = body.messages?.[0]?.content ?? body.input ?? "";
+    prompts.push(prompt);
+    const content = prompt.includes("原型引用修复请求")
+      ? JSON.stringify({ prototype: repairedPrototype, docs: product.docs })
+      : JSON.stringify({ prototype: brokenPrototype, docs: product.docs });
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  try {
+    const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+    workerUrl.searchParams.set("staged-prototype-references", `${process.pid}-${Date.now()}`);
+    const { default: worker } = await import(workerUrl.href);
+    const response = await worker.fetch(new Request("http://localhost/api/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        idea: "客户希望输入软件想法后自动得到完整开发前工程文档",
+        model: "mock-development-model",
+        provider: "OpenAI 兼容接口",
+        baseUrl: `http://127.0.0.1:${address.port}/v1/chat/completions`,
+        apiKey: "",
+        stage: "prototype",
+        checkpoint: product,
+      }),
+    }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+    const payload = await response.json();
+    assert.equal(payload.mode, "partial", JSON.stringify(payload));
+    assert.equal(payload.checkpoint.prototype.length, product.prototype.length);
+    assert.ok(payload.checkpoint.prototype[2].layout.every((item) => item.length >= 3));
+    assert.ok(payload.checkpoint.prototype[2].dataBindings[0].length >= 8);
+    assert.ok(payload.checkpoint.prototype[2].components.every((item) => item.length >= 3));
+    assert.ok(payload.checkpoint.prototype[2].components.length >= 3);
+    assert.ok(payload.checkpoint.prototype[2].states.length >= 4);
+    assert.ok(payload.checkpoint.prototype[2].states.every((item) => item.length >= 3));
+    assert.ok(payload.checkpoint.prototype[2].interactions.every((item) => item.length >= 8));
+    assert.ok(payload.checkpoint.prototype.every((screen) => screen.dataBindings.every((binding) => binding.length >= 8)));
+    assert.ok(payload.checkpoint.prototype.every((screen) => screen.accessibility.every((item) => item.length >= 8)));
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1], /原型引用修复请求/);
+    assert.match(prompts[1], /可验证的键盘导航/);
   } finally {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
@@ -672,7 +756,7 @@ test("staged engineering system batch uses one semantic contract and normalizes 
         baseUrl: `http://127.0.0.1:${address.port}/v1/chat/completions`,
         apiKey: "",
         stage: "engineering-system",
-        checkpoint: product,
+        checkpoint: { ...product, engineering: { ...engineeringSystemPayload().engineering, ...engineeringQualityPayload().engineering } },
       }),
     }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
 
@@ -704,6 +788,7 @@ test("staged engineering operations accepts concise task category labels", async
     const body = JSON.parse(raw);
     const prompt = body.messages?.[0]?.content ?? body.input ?? "";
     assert.match(prompt, /允许 `ai`、`qa`、`ui` 等两字符类别/);
+    assert.match(prompt, /每一个 requirement、MVP feature、prototype screen、API、数据实体、测试用例和任务都至少要出现在一条 traceability/);
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(engineeringOperationsPayload()) } }] }));
   });
@@ -725,7 +810,7 @@ test("staged engineering operations accepts concise task category labels", async
         baseUrl: `http://127.0.0.1:${address.port}/v1/chat/completions`,
         apiKey: "",
         stage: "engineering-operations",
-        checkpoint: product,
+        checkpoint: { ...product, engineering: { ...engineeringSystemPayload().engineering, ...engineeringQualityPayload().engineering } },
       }),
     }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
 
@@ -734,6 +819,214 @@ test("staged engineering operations accepts concise task category labels", async
     assert.equal(payload.mode, "partial", JSON.stringify(payload));
     assert.equal(attempts, 1);
     assert.equal(payload.checkpoint.engineering.tasks[3].type, "ai");
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("staged engineering operations repairs traceability coverage gaps before saving", async () => {
+  const product = productPayload();
+  const operations = engineeringOperationsPayload().engineering;
+  const brokenOperations = {
+    ...operations,
+    traceability: operations.traceability.filter((trace) => trace.taskId !== "TASK-003" && !trace.testIds.includes("TEST-002")),
+  };
+  const prompts = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    const prompt = body.messages?.[0]?.content ?? body.input ?? "";
+    prompts.push(prompt);
+    const content = prompt.includes("工程追踪引用修复请求")
+      ? JSON.stringify({ engineering: operations })
+      : JSON.stringify({ engineering: brokenOperations });
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content } }] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  try {
+    const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+    workerUrl.searchParams.set("engineering-operations-traceability", `${process.pid}-${Date.now()}`);
+    const { default: worker } = await import(workerUrl.href);
+    const response = await worker.fetch(new Request("http://localhost/api/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        idea: "客户希望输入软件想法后自动得到完整开发前工程文档",
+        model: "mock-development-model",
+        provider: "OpenAI 兼容接口",
+        baseUrl: `http://127.0.0.1:${address.port}/v1/chat/completions`,
+        apiKey: "",
+        stage: "engineering-operations",
+        checkpoint: { ...product, engineering: { ...engineeringSystemPayload().engineering, ...engineeringQualityPayload().engineering } },
+      }),
+    }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+
+    const payload = await response.json();
+    assert.equal(payload.mode, "partial", JSON.stringify(payload));
+    assert.equal(payload.checkpoint.engineering.traceability.length, operations.traceability.length);
+    assert.equal(prompts.length, 1);
+    assert.ok(!prompts[0].includes("工程追踪引用修复请求"));
+    assert.ok(payload.checkpoint.engineering.traceability.some((trace) => trace.testIds.includes("TEST-002")));
+    assert.ok(payload.checkpoint.engineering.traceability.some((trace) => trace.taskId === "TASK-003"));
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("staged engineering operations deterministically repairs conflicting traceability relationships", async () => {
+  const product = productPayload();
+  const operations = engineeringOperationsPayload().engineering;
+  const brokenOperations = {
+    ...operations,
+    traceability: operations.traceability.map((trace, index) => index === 6 ? { ...trace, requirementId: "AC-001", screenId: "overview" } : trace),
+  };
+  const prompts = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    prompts.push(body.messages?.[0]?.content ?? body.input ?? "");
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ engineering: brokenOperations }) } }] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  try {
+    const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+    workerUrl.searchParams.set("engineering-operations-conflicting-traceability", `${process.pid}-${Date.now()}`);
+    const { default: worker } = await import(workerUrl.href);
+    const response = await worker.fetch(new Request("http://localhost/api/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        idea: "客户希望输入软件想法后自动得到完整开发前工程文档",
+        model: "mock-development-model",
+        provider: "OpenAI 兼容接口",
+        baseUrl: `http://127.0.0.1:${address.port}/v1/chat/completions`,
+        apiKey: "",
+        stage: "engineering-operations",
+        checkpoint: { ...product, engineering: { ...engineeringSystemPayload().engineering, ...engineeringQualityPayload().engineering } },
+      }),
+    }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.mode, "partial", JSON.stringify(payload));
+    assert.equal(prompts.length, 1);
+    assert.ok(!prompts[0].includes("工程追踪引用修复请求"));
+    assert.ok(!payload.checkpoint.engineering.traceability.some((trace) => trace.requirementId === "AC-001" && trace.featureId === "FEAT-002"));
+    assert.ok(!payload.checkpoint.engineering.traceability.some((trace) => trace.screenId === "overview" && trace.featureId === "FEAT-002"));
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("staged engineering operations merges duplicate traceability rows before reference repair", async () => {
+  const product = productPayload();
+  const operations = engineeringOperationsPayload().engineering;
+  const duplicateOperations = {
+    ...operations,
+    traceability: [...operations.traceability, { ...operations.traceability[0], testIds: [...operations.traceability[0].testIds] }],
+  };
+  const prompts = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    prompts.push(body.messages?.[0]?.content ?? body.input ?? "");
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ engineering: duplicateOperations }) } }] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  try {
+    const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+    workerUrl.searchParams.set("engineering-operations-dedup", `${process.pid}-${Date.now()}`);
+    const { default: worker } = await import(workerUrl.href);
+    const response = await worker.fetch(new Request("http://localhost/api/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        idea: "客户希望输入软件想法后自动得到完整开发前工程文档",
+        model: "mock-development-model",
+        provider: "OpenAI 兼容接口",
+        baseUrl: `http://127.0.0.1:${address.port}/v1/chat/completions`,
+        apiKey: "",
+        stage: "engineering-operations",
+        checkpoint: { ...product, engineering: { ...engineeringSystemPayload().engineering, ...engineeringQualityPayload().engineering } },
+      }),
+    }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.mode, "partial", JSON.stringify(payload));
+    assert.equal(payload.checkpoint.engineering.traceability.length, operations.traceability.length);
+    assert.equal(prompts.length, 1);
+    assert.ok(!prompts[0].includes("工程追踪引用修复请求"));
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("audit deterministically repairs missing prototype and requirement trace coverage", async () => {
+  const product = productPayload();
+  const operations = engineeringOperationsPayload().engineering;
+  const brokenTraceability = operations.traceability.map((trace) => trace.screenId === "engineering" ? { ...trace, screenId: "overview" } : trace);
+  const checkpoint = {
+    ...product,
+    engineering: {
+      ...engineeringDocumentsPayload().engineering,
+      ...engineeringSystemPayload().engineering,
+      ...engineeringQualityPayload().engineering,
+      ...operations,
+      traceability: brokenTraceability,
+    },
+  };
+  let requests = 0;
+  const server = createServer(async (_request, response) => {
+    requests += 1;
+    response.writeHead(500, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: "不应调用模型修复" }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  try {
+    const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+    workerUrl.searchParams.set("audit-trace-coverage", `${process.pid}-${Date.now()}`);
+    const { default: worker } = await import(workerUrl.href);
+    const response = await worker.fetch(new Request("http://localhost/api/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        idea: product.idea,
+        model: "mock-development-model",
+        provider: "OpenAI 兼容接口",
+        baseUrl: `http://127.0.0.1:${address.port}/v1/chat/completions`,
+        apiKey: "",
+        stage: "audit",
+        checkpoint,
+      }),
+    }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.mode, "model", JSON.stringify(payload));
+    assert.equal(requests, 0);
+    assert.equal(payload.project.readiness.status, "ready");
+    assert.ok(payload.project.engineering.traceability.some((trace) => trace.screenId === "engineering"));
+    assert.ok(payload.project.engineering.traceability.some((trace) => trace.featureId === "FEAT-005"));
+    assert.ok(payload.project.engineering.traceability.some((trace) => trace.requirementId === "AC-005"));
   } finally {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
@@ -811,8 +1104,82 @@ test("audit preserves validated fields when a repair returns only a nested field
     assert.equal(payload.project.brief.goal, product.brief.goal);
     assert.equal(payload.project.engineering.stateModels[0].name, system.stateModels[0].name);
     assert.equal(payload.project.engineering.stateModels[0].transitions[0].to, "queued");
-    assert.equal(payload.project.engineering.traceability.length, 8);
+    assert.equal(payload.project.engineering.traceability.length, 10);
     assert.ok(attempts >= 3);
+  } finally {
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("audit safely repairs readiness input/output and goal-link gaps without confirming open questions", async () => {
+  const product = productPayload();
+  const checkpoint = {
+    ...product,
+    brief: { ...product.brief, goal: "一个完全无关的项目目标陈述，无法回溯需求" },
+    decomposition: { ...product.decomposition, inputs: ["客户输入的软件想法"], outputs: ["系统输出的工程结果"] },
+    users: product.users.map((user) => {
+      const copy = { ...user };
+      delete copy.primary;
+      return copy;
+    }),
+    engineering: {
+      ...engineeringDocumentsPayload().engineering,
+      ...engineeringSystemPayload().engineering,
+      ...engineeringQualityPayload().engineering,
+      ...engineeringOperationsPayload().engineering,
+    },
+  };
+  let attempts = 0;
+  const server = createServer(async (request, response) => {
+    attempts += 1;
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    const prompt = body.messages?.[0]?.content ?? body.input ?? "";
+    const changes = prompt.includes("当前阶段：decompose")
+      ? { decomposition: checkpoint.decomposition }
+      : prompt.includes("当前阶段：brief")
+        ? { brief: checkpoint.brief }
+        : prompt.includes("当前阶段：users")
+          ? { users: checkpoint.users }
+        : {};
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ changes }) } }] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  try {
+    const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+    workerUrl.searchParams.set("audit-safe-repair", `${process.pid}-${Date.now()}`);
+    const { default: worker } = await import(workerUrl.href);
+    const response = await worker.fetch(new Request("http://localhost/api/generate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        idea: product.idea,
+        model: "mock-development-model",
+        provider: "OpenAI 兼容接口",
+        baseUrl: `http://127.0.0.1:${address.port}/v1/chat/completions`,
+        apiKey: "",
+        stage: "audit",
+        checkpoint,
+      }),
+    }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+
+    assert.equal(response.status, 200);
+    const payload = await response.json();
+    assert.equal(payload.mode, "model", JSON.stringify(payload));
+    assert.equal(attempts, 3);
+    assert.equal(payload.project.readiness.status, "ready");
+    assert.ok(payload.project.decomposition.inputs[0].includes("待客户补充"));
+    assert.ok(payload.project.decomposition.outputs[0].includes("待客户确认"));
+    assert.ok(payload.project.brief.goal.includes(product.decomposition.goal.slice(0, 12)));
+    assert.equal(payload.project.users.filter((user) => user.primary === true).length, 1);
+    assert.deepEqual(payload.project.decomposition.openQuestions, product.decomposition.openQuestions);
+    assert.ok(payload.project.readiness.issues.length > 0);
+    assert.ok(payload.project.readiness.issues.every((issue) => issue.id === "REQ-OPEN-QUESTIONS" && issue.status === "warning"));
   } finally {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
@@ -867,6 +1234,7 @@ test("engineering documents use a registry, repair one document, and preserve co
     },
   });
   let firstDocumentAttempts = 0;
+  let lastDocumentPrompt = "";
   const server = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
@@ -876,6 +1244,7 @@ test("engineering documents use a registry, repair one document, and preserve co
     if (prompt.includes("固定文档蓝图")) {
       content = JSON.stringify(registry);
     } else {
+      lastDocumentPrompt = prompt;
       const planJson = prompt.match(/当前文档注册项：(.+)\nreferences 只允许使用这些真实 ID：/s)?.[1];
       const plan = planJson ? JSON.parse(planJson) : plans[0];
       const valid = structuredDocument(plan);
@@ -932,8 +1301,121 @@ test("engineering documents use a registry, repair one document, and preserve co
       assert.deepEqual(completedPayload.checkpoint.engineering.documents[0], firstPayload.checkpoint.engineering.documents[0]);
     }
     assert.deepEqual(completedPayload.checkpoint.engineering.documents.map((item) => item.id), plans.map((item) => item.id));
+    const engineeringBaseline = { ...completedPayload.checkpoint.engineering, ...engineeringSystemPayload().engineering, ...engineeringQualityPayload().engineering, ...engineeringOperationsPayload().engineering };
+    const contractResponse = await worker.fetch(new Request("http://localhost/api/generate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...config, workflowVersion: 2, stage: "engineering-document", nextBatch: 12, documentIndex: 0, checkpoint: { ...completedPayload.checkpoint, _workflow: { version: 2 }, engineering: engineeringBaseline } }) }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+    const contractDocument = await contractResponse.json();
+    assert.equal(contractDocument.mode, "partial", JSON.stringify(contractDocument));
+    assert.match(lastDocumentPrompt, /工程基线（必须保持接口字段、实体、状态和业务规则一致/);
+    assert.ok(lastDocumentPrompt.includes(JSON.stringify(engineeringBaseline.apiContracts)), "document model must receive the real API contract baseline");
+    assert.deepEqual(contractDocument.checkpoint.engineering.apiContracts, engineeringBaseline.apiContracts, "writing a document must preserve the agreed contracts");
     assert.ok(completedPayload.checkpoint.engineering.documents.every((document) => document.sections.length === 5 && document.sections.every((section) => section.content.length >= 80 && /输入：/.test(section.content) && /异常处理：/.test(section.content))));
   } finally {
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("workflow v2 requires review before downstream generation and records actual usage", async () => {
+  let calls = 0;
+  const product = productPayload();
+  const server = createServer(async (request, response) => {
+    for await (const chunk of request) { void chunk; /* consume the model request */ }
+    calls += 1;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ flow: product.flow }) } }], usage: { prompt_tokens: 123, completion_tokens: 45 } }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { default: worker } = await import(`../dist/server/index.js?v2-gates=${Date.now()}`);
+    const config = { idea: "客户希望输入软件想法后自动得到完整开发前工程文档", model: "mock-development-model", provider: "OpenAI 兼容接口", baseUrl: `http://127.0.0.1:${server.address().port}/v1/chat/completions`, workflowVersion: 2, stage: "flow", nextBatch: 4, checkpoint: { ...product, _workflow: { version: 2 } } };
+    const post = (body) => worker.fetch(new Request("http://localhost/api/generate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+    const blocked = await post(config);
+    assert.equal(blocked.status, 409);
+    assert.equal((await blocked.json()).reviewGate, "requirements");
+    assert.equal(calls, 0, "unconfirmed requirements must not trigger a model call");
+    const confirmed = await post({ ...config, confirmedGate: "requirements" });
+    const result = await confirmed.json();
+    assert.equal(result.mode, "partial", JSON.stringify(result));
+    assert.deepEqual(result.checkpoint._workflow.approvals, ["requirements"]);
+    assert.equal(result.checkpoint._workflow.metrics[0].calls[0].inputTokens, 123);
+    assert.equal(result.checkpoint._workflow.metrics[0].calls[0].outputTokens, 45);
+    assert.equal(calls, 1);
+    const professional = { ...config, professionalDelivery: true, confirmedGate: "requirements" };
+    const undecided = await post(professional);
+    assert.equal(undecided.status, 409);
+    assert.equal((await undecided.json()).reviewGate, "requirements");
+    assert.equal(calls, 1, "missing professional decisions must not trigger a model call");
+    const requirementDecisions = product.decomposition.openQuestions.map((question, index) => ({ id: `Q-${String(index + 1).padStart(3, "0")}`, question, blocking: true, status: "assumption", conclusion: "按内部团队使用的假设进行方案设计，业务评审时核对", impact: "接口和数据访问仅限授权内部成员，需要验收权限边界" }));
+    const reviewed = await post({ ...professional, requirementDecisions });
+    const reviewedResult = await reviewed.json();
+    assert.equal(reviewedResult.mode, "partial", JSON.stringify(reviewedResult));
+    assert.equal(reviewedResult.checkpoint._workflow.professionalDelivery, true);
+    assert.deepEqual(reviewedResult.checkpoint._workflow.requirementDecisions, requirementDecisions);
+    assert.equal(calls, 2);
+    const productBlocked = await post({ ...config, stage: "tech", nextBatch: 7 });
+    assert.equal(productBlocked.status, 409);
+    assert.equal((await productBlocked.json()).reviewGate, "product");
+    assert.equal(calls, 2);
+  } finally { await new Promise((resolve) => server.close(resolve)); }
+});
+
+test("workflow v2 generates system contracts before document bodies and rejects the legacy cursor", async () => {
+  let calls = 0;
+  const server = createServer(async (request, response) => {
+    for await (const chunk of request) { void chunk; /* consume the model request */ }
+    calls += 1;
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(engineeringSystemPayload()) } }] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { default: worker } = await import(`../dist/server/index.js?v2-order=${Date.now()}`);
+    const body = { idea: "客户希望输入软件想法后自动得到完整开发前工程文档", model: "mock-development-model", provider: "OpenAI 兼容接口", baseUrl: `http://127.0.0.1:${server.address().port}/v1/chat/completions`, workflowVersion: 2, stage: "engineering-system", checkpoint: { ...productPayload(), _workflow: { version: 2, approvals: ["requirements", "product"] } } };
+    const post = (nextBatch) => worker.fetch(new Request("http://localhost/api/generate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, nextBatch }) }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+    assert.equal((await post(21)).status, 400, "v1 engineering-system cursor must not be reinterpreted as v2");
+    assert.equal(calls, 0);
+    const response = await post(9);
+    const result = await response.json();
+    assert.equal(result.mode, "partial", JSON.stringify(result));
+    assert.ok(result.checkpoint.engineering.apiContracts.length > 0);
+    assert.equal((result.checkpoint.engineering.documents ?? []).length, 0);
+    assert.equal(calls, 1);
+  } finally { await new Promise((resolve) => server.close(resolve)); }
+});
+
+test("MVP missing acceptance coverage is repaired without changing upstream requirements and stays blocked after failed repair", async () => {
+  for (const succeeds of [true, false]) {
+    const product = productPayload();
+    const incomplete = structuredClone(product.features);
+    for (const feature of incomplete) feature.requirementIds = feature.requirementIds.filter((id) => id !== "AC-004");
+    // Retain valid field shape so this exercises cross-reference repair.
+    for (const feature of incomplete) if (!feature.requirementIds.length) feature.requirementIds = ["AC-001"];
+    let calls = 0;
+    let repairPrompt = "";
+    const server = createServer(async (request, response) => {
+      let raw = "";
+      for await (const chunk of request) raw += chunk;
+      const body = JSON.parse(raw);
+      calls += 1;
+      if (calls > 1) repairPrompt = body.messages?.[0]?.content ?? body.input ?? "";
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ features: calls > 1 && succeeds ? product.features : incomplete, decomposition: { acceptanceCriteria: [] } }) } }] }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { default: worker } = await import(`../dist/server/index.js?feature-repair=${succeeds}-${Date.now()}`);
+      const response = await worker.fetch(new Request("http://localhost/api/generate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idea: "客户希望输入软件想法后自动得到完整开发前工程文档", model: "mock-development-model", provider: "OpenAI 兼容接口", baseUrl: `http://127.0.0.1:${server.address().port}/v1/chat/completions`, workflowVersion: 2, stage: "features", nextBatch: 5, checkpoint: { ...product, _workflow: { version: 2, approvals: ["requirements"] } } }) }), { ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) } }, { waitUntil() {}, passThroughOnException() {} });
+      const result = await response.json();
+      assert.match(repairPrompt, /AC-004/);
+      if (succeeds) {
+        assert.equal(result.mode, "partial", JSON.stringify(result));
+        assert.equal(calls, 2);
+        assert.deepEqual(result.checkpoint.decomposition.acceptanceCriteria, product.decomposition.acceptanceCriteria);
+        assert.ok(result.checkpoint.features.some((feature) => feature.requirementIds.includes("AC-004")));
+      } else {
+        assert.equal(result.mode, "error", JSON.stringify(result));
+        assert.equal(calls, 3);
+        assert.ok(result.issues.some((item) => item.message.includes("AC-004")));
+      }
+    } finally { await new Promise((resolve) => server.close(resolve)); }
   }
 });

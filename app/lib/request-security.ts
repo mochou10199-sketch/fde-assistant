@@ -1,9 +1,13 @@
 const productionFlag = "production";
+const trustedProxyFlag = "true";
+const originalHostHeader = "x-fde-original-host";
+const localClientHeader = "x-fde-local-client";
 
 export const MAX_ASK_BODY_BYTES = 64 * 1024;
 export const MAX_GENERATE_BODY_BYTES = 3 * 1024 * 1024;
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+const maxLocalRateBuckets = 2_000;
 let rateLimitSchemaReady: Promise<boolean> | null = null;
 
 export function isProductionRuntime() {
@@ -49,10 +53,42 @@ export function getRequestOwnerId(request: Request) {
 }
 
 export function isLocalRequest(request: Request) {
-  const url = new URL(request.url);
-  if (url.protocol !== "http:") return false;
-  const hostname = url.hostname;
+  const requestOrigin = getRequestOrigin(request);
+  if (!requestOrigin || requestOrigin.protocol !== "http:") return false;
+  const hostname = requestOrigin.hostname;
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]" || hostname === "::1";
+}
+
+function getRequestOrigin(request: Request) {
+  // The local production proxy rewrites Host before forwarding to vinext. Only
+  // trust its replacement header when this process explicitly opted into that
+  // private proxy contract; a public caller must never be able to mark its
+  // own request as local by sending the same header to a Worker.
+  if (process.env.FDE_TRUSTED_PROXY?.trim().toLowerCase() === trustedProxyFlag) {
+    const originalHost = request.headers.get(originalHostHeader)?.trim() ?? "";
+    if (originalHost) {
+      try {
+        const parsed = new URL(`http://${originalHost}`);
+        if (!parsed.username && !parsed.password && !parsed.search && !parsed.hash && parsed.pathname === "/") {
+          // A public listener can receive a forged `Host: localhost`. The
+          // secure Node proxy also attests whether the TCP peer was loopback;
+          // without that attestation, a local-looking host is still hosted.
+          const localClient = request.headers.get(localClientHeader)?.trim().toLowerCase() === trustedProxyFlag;
+          if ((parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]" || parsed.hostname === "::1") && !localClient) return null;
+          return parsed;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+  }
+
+  try {
+    return new URL(request.url);
+  } catch {
+    return null;
+  }
 }
 
 export function isHostedProductionRequest(request: Request) {
@@ -67,7 +103,12 @@ export function crossOriginFailure(request: Request) {
   const origin = request.headers.get("origin");
   if (!origin) return null;
   try {
-    if (new URL(origin).origin !== new URL(request.url).origin) {
+    // The desktop runtime forwards requests through a loopback proxy. The
+    // upstream request URL contains the proxy's private port, while the
+    // browser Origin contains the client-facing port. Compare against the
+    // trusted client-facing origin when that proxy contract is active.
+    const requestOrigin = getRequestOrigin(request);
+    if (!requestOrigin || new URL(origin).origin !== requestOrigin.origin) {
       return jsonResponse({ error: "请求来源不受信任。" }, { status: 403 });
     }
   } catch {
@@ -181,7 +222,14 @@ async function persistentRateLimit(request: Request, key: string, limit: number,
 }
 
 export async function rateLimitFailure(request: Request, bucket: string, limit: number, windowMs = 60_000) {
-  const identity = getRequestIdentity(request)?.userId || request.headers.get("cf-connecting-ip") || "anonymous";
+  const authenticatedIdentity = getRequestIdentity(request)?.userId;
+  const forwardedIp = request.headers.get("cf-connecting-ip")?.trim() ?? "";
+  // A local client can provide arbitrary Cloudflare-style headers. Keep it in
+  // one fallback bucket so those headers cannot shard the in-memory limiter.
+  // On hosted requests the real D1 limiter is required before this fallback
+  // can be used, so a forwarded address is only a fallback identity there.
+  const identity = authenticatedIdentity
+    || (isLocalRequest(request) ? "local" : forwardedIp && forwardedIp.length <= 128 && !hasControlCharacter(forwardedIp) ? forwardedIp : "anonymous");
   const key = `${bucket}:${identity}`;
   const now = Date.now();
   const persistent = await persistentRateLimit(request, key, limit, windowMs);
@@ -192,20 +240,26 @@ export async function rateLimitFailure(request: Request, bucket: string, limit: 
     );
   }
   const entry = persistent ?? (() => {
+    for (const [candidateKey, candidate] of rateBuckets) {
+      if (candidate.resetAt <= now) rateBuckets.delete(candidateKey);
+    }
+    if (!rateBuckets.has(key) && rateBuckets.size >= maxLocalRateBuckets) {
+      let oldestKey: string | undefined;
+      let oldestResetAt = Number.POSITIVE_INFINITY;
+      for (const [candidateKey, candidate] of rateBuckets) {
+        if (candidate.resetAt < oldestResetAt) {
+          oldestKey = candidateKey;
+          oldestResetAt = candidate.resetAt;
+        }
+      }
+      if (oldestKey) rateBuckets.delete(oldestKey);
+    }
     const current = rateBuckets.get(key);
     const next = !current || current.resetAt <= now ? { count: 0, resetAt: now + windowMs } : current;
     next.count += 1;
     rateBuckets.set(key, next);
     return next;
   })();
-
-  // Keep the local fallback bounded when running without a D1 binding.
-  if (rateBuckets.size > 2_000) {
-    for (const [candidateKey, candidate] of rateBuckets) {
-      if (candidate.resetAt <= now) rateBuckets.delete(candidateKey);
-    }
-  }
-
   if (entry.count <= limit) return null;
   const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
   return jsonResponse(

@@ -1,4 +1,6 @@
+import type { DeliveryReview } from "./delivery-review";
 export type RequirementActor = {
+  id: string;
   name: string;
   role: string;
   needs: string;
@@ -8,6 +10,7 @@ export type RequirementActor = {
 export type RequirementScenario = {
   id: string;
   title: string;
+  actorId: string;
   actor: string;
   trigger: string;
   precondition: string;
@@ -262,6 +265,7 @@ export type DevelopmentReadiness = {
 };
 
 export type Project = {
+  deliveryReview?: DeliveryReview;
   provenance?: {
     origin: "model";
     label: string;
@@ -272,10 +276,10 @@ export type Project = {
   oneLiner: string;
   decomposition: RequirementDecomposition;
   brief: { problem: string; solution: string; goal: string; constraints: string };
-  users: Array<{ name: string; role: string; description: string; tags: string[]; jobs: string[]; painPoints: string[]; successSignals: string[]; evidence: string; primary?: boolean }>;
-  flow: Array<{ title: string; description: string; actor: string; preconditions: string[]; inputs: string[]; systemActions: string[]; outputs: string[]; exceptions: string[]; screenId: string }>;
-  features: Array<{ id: string; title: string; description: string; value: string; priority: "P0" | "P1" | "P2"; userStory: string; preconditions: string[]; acceptanceCriteria: string[]; businessRules: string[]; edgeCases: string[]; dependencies: string[] }>;
-  prototype: Array<{ id: string; label: string; title: string; description: string; cta: string; route: string; layout: string[]; components: string[]; states: string[]; interactions: string[]; dataBindings: string[]; accessibility: string[] }>;
+  users: Array<{ actorId: string; name: string; role: string; description: string; tags: string[]; jobs: string[]; painPoints: string[]; successSignals: string[]; evidence: string; primary?: boolean }>;
+  flow: Array<{ title: string; description: string; actorId: string; actor: string; scenarioId: string; preconditions: string[]; inputs: string[]; systemActions: string[]; outputs: string[]; exceptions: string[]; screenId: string }>;
+  features: Array<{ id: string; title: string; description: string; value: string; priority: "P0" | "P1" | "P2"; userStory: string; requirementIds: string[]; scenarioIds: string[]; preconditions: string[]; acceptanceCriteria: string[]; businessRules: string[]; edgeCases: string[]; dependencies: string[] }>;
+  prototype: Array<{ id: string; label: string; title: string; description: string; cta: string; route: string; featureIds: string[]; layout: string[]; components: string[]; states: string[]; interactions: string[]; dataBindings: string[]; accessibility: string[] }>;
   tech: { conclusion: string; score: number; summary: string; stack: string[]; risks: string[]; architecture: Array<{ title: string; description: string; primary?: boolean }>; assumptions: string[]; verificationPlan: string[]; operationalNotes: string[] };
   docs: Array<{ title: string; description: string; type: string; highlight?: boolean }>;
   engineering: EngineeringDesign;

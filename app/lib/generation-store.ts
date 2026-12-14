@@ -1,6 +1,6 @@
 import { isProductionRuntime } from "./request-security";
 
-export type GenerationJobStatus = "running" | "failed" | "succeeded";
+export type GenerationJobStatus = "running" | "paused" | "failed" | "succeeded";
 
 export type GenerationJob = {
   generationId: string;
@@ -122,6 +122,9 @@ async function ensureSchema(db: D1Database) {
 }
 
 async function expireStaleRunningJobs(db: D1Database) {
+  // Legacy jobs used `running` even between requests. Preserve their checkpoint,
+  // but release the owner slot when no batch holds a lease.
+  await db.prepare("UPDATE generation_jobs SET status = 'paused' WHERE status = 'running' AND active_batch IS NULL AND active_token IS NULL").run();
   // A request can disappear after claiming a batch (tab close, network loss or
   // an isolate restart). The per-owner partial unique index would otherwise
   // keep that abandoned job in `running` forever and block a new generation.
@@ -147,7 +150,7 @@ function parseJob(row: GenerationJobRow | null): GenerationJob | null {
     const project = row.project_json ? JSON.parse(row.project_json) as unknown : null;
     if (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint)) return null;
     if (project !== null && (!project || typeof project !== "object" || Array.isArray(project))) return null;
-    if (!Number.isInteger(row.next_batch) || !["running", "failed", "succeeded"].includes(row.status)) return null;
+    if (!Number.isInteger(row.next_batch) || !["running", "paused", "failed", "succeeded"].includes(row.status)) return null;
     if (row.active_batch !== null && !Number.isInteger(row.active_batch)) return null;
     return {
       generationId: row.generation_id,
@@ -267,7 +270,7 @@ export async function claimGenerationBatch(input: {
         UPDATE generation_jobs
         SET next_batch = ?, active_batch = ?, active_token = ?, active_started_at = CURRENT_TIMESTAMP, status = 'running', error_text = NULL, updated_at = CURRENT_TIMESTAMP
         WHERE generation_id = ? AND owner_id = ? AND next_batch = ? AND status = 'failed'
-          AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))
+          AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-8 minutes'))
       `).bind(
         input.expectedBatch,
         input.expectedBatch,
@@ -283,7 +286,7 @@ export async function claimGenerationBatch(input: {
       UPDATE generation_jobs
       SET active_batch = ?, active_token = ?, active_started_at = CURRENT_TIMESTAMP, status = 'running', error_text = NULL, updated_at = CURRENT_TIMESTAMP
       WHERE generation_id = ? AND owner_id = ? AND next_batch = ?
-        AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-5 minutes'))
+        AND (active_batch IS NULL OR active_started_at IS NULL OR active_started_at < datetime('now', '-8 minutes'))
     `).bind(
       input.expectedBatch,
       token,
